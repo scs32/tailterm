@@ -7,7 +7,11 @@
 //   P3  how the Bugs (and Features) tab reaches its first painted row in
 //       Chromium and WebKit, cold and warm cache, at two round-trip times;
 //   P4  what a background refresh fetches with the Bugs, Board, Agents and
-//       Tasks tabs open alone while a live event arrives every second.
+//       Tasks tabs open alone while a live event arrives every second;
+//   R   (bug wi_faa1b0c32280253c) the time to a painted and to a current Bugs
+//       list on returning from another tab after a visible session and an
+//       absence with bug changes at a stated rate, on a compressed clock, plus
+//       a full-list render probe from memory.
 //
 // No live hub, profile, tmux or network access: the browser pages talk to an
 // in-page synthetic transport, and the hub runs on 127.0.0.1 with a temporary
@@ -19,6 +23,10 @@
 //   MEASURE_PHASES=hub,first,refresh (default all three)
 //   MEASURE_SAMPLES=5 MEASURE_REFRESH_SECONDS=60 MEASURE_PAGE_MS=<ms>
 //   MEASURE_OUT=<file.json> (raw results; the tables print to stdout)
+//   Return phase (MEASURE_PHASES=return): MEASURE_RATE=100 distinct bugs
+//   changed per hour, MEASURE_TIME_SCALE=60 (one wall second per minute),
+//   MEASURE_ABSENCES=5,30,120 and MEASURE_SESSIONS=0,60 (minutes),
+//   MEASURE_RETURN_SAMPLES=3, MEASURE_RENDER_PROBES=15, MEASURE_RTT=80.
 import { chromium, webkit } from "@playwright/test";
 import { createServer } from "vite";
 import { spawn } from "node:child_process";
@@ -38,6 +46,15 @@ const REFRESH_MS = 20000;
 // After the first row paints, totals keep counting for this long, so a warm
 // load's after-paint background refresh is included.
 const SETTLE_MS = 5000;
+const list = (name, fallback) =>
+  (process.env[name] || fallback).split(",").filter(Boolean).map(Number);
+const RATE = Number(process.env.MEASURE_RATE || 100);
+const TIME_SCALE = Number(process.env.MEASURE_TIME_SCALE || 60);
+const ABSENCES = list("MEASURE_ABSENCES", "5,30,120");
+const SESSIONS = list("MEASURE_SESSIONS", "0,60");
+const RETURN_SAMPLES = Number(process.env.MEASURE_RETURN_SAMPLES || 3);
+const RENDER_PROBES = Number(process.env.MEASURE_RENDER_PROBES || 15);
+const RETURN_RTT = Number(process.env.MEASURE_RTT || 80);
 const PHASES = new Set(
   (process.env.MEASURE_PHASES || "hub,first,refresh").split(","),
 );
@@ -208,6 +225,7 @@ async function fixturePage({
   pageMs,
   backlog,
   refreshMs,
+  hiddenFollowMs,
   itemCount,
   kindSource,
   descriptionSource,
@@ -337,7 +355,7 @@ async function fixturePage({
   }));
 
   const log = [];
-  const stats = { unknown: new Set(), writes: 0 };
+  const stats = { unknown: new Set(), writes: 0, resets: 0 };
   let eventSeq = backlog;
   const waiters = new Set();
   let liveTimer = null;
@@ -517,19 +535,51 @@ async function fixturePage({
       const q = (name) => u.searchParams.get(name);
       const cursor = `${changeSeq}.0`;
       const since = Number(String(q("since")).split(".")[0]);
-      if (!(since <= changeSeq))
+      const resetAnswer = () => {
+        entry.reset = true;
+        stats.resets++;
         return respond({ items: [], next: 0, cursor, reset: true });
+      };
+      if (!(since <= changeSeq)) return resetAnswer();
+      const byId = new Map(items.map((x) => [x.id, x]));
+      const matches = (x) =>
+        x &&
+        (!q("taskId") || x.taskId === q("taskId")) &&
+        (!q("kind") || x.kind === q("kind"));
+      // With limit, the hub's paged answer (bug wi_faa1b0c32280253c): scan
+      // the change log in seq order, stop before the row that would add item
+      // limit+1, and name the last row taken as the cursor; more says the
+      // caller asks again from it. Without limit, today's answer: every
+      // changed item, or a reset over 200.
+      const limit = Number(q("limit") || 0);
+      if (limit > 0) {
+        const room = Math.min(200, limit);
+        const ids = new Set();
+        let upto = changeSeq;
+        for (const [seq, id] of changeLog) {
+          if (seq <= since) continue;
+          if (matches(byId.get(id)) && !ids.has(id)) {
+            if (ids.size === room) {
+              upto = seq - 1;
+              break;
+            }
+            ids.add(id);
+          }
+        }
+        const list = items.filter((x) => ids.has(x.id));
+        return respond({
+          items: list,
+          next: 0,
+          cursor: `${upto}.0`,
+          changes: true,
+          more: upto < changeSeq,
+        });
+      }
       const ids = new Set(
         changeLog.filter(([seq]) => seq > since).map(([, id]) => id),
       );
-      const list = items.filter(
-        (x) =>
-          ids.has(x.id) &&
-          (!q("taskId") || x.taskId === q("taskId")) &&
-          (!q("kind") || x.kind === q("kind")),
-      );
-      if (list.length > 200)
-        return respond({ items: [], next: 0, cursor, reset: true });
+      const list = items.filter((x) => ids.has(x.id) && matches(x));
+      if (list.length > 200) return resetAnswer();
       return respond({ items: list, next: 0, cursor, changes: true });
     }
     if (p === "/v1/work-items") {
@@ -655,6 +705,15 @@ async function fixturePage({
         );
     }
   };
+  // Every listTasks the views make, with the goal of the first project it
+  // returned: the render probe's anchor.
+  const taskReads = [];
+  const listTasks = client.listTasks;
+  client.listTasks = async (...args) => {
+    const value = await listTasks(...args);
+    taskReads.push({ end: performance.now(), goal: value?.[0]?.goal });
+    return value;
+  };
   const noop = () => {};
   const common = {
     client: () => client,
@@ -686,6 +745,9 @@ async function fixturePage({
       closeDialog: noop,
       openBoard: noop,
       draftPersistence: vault.workItemDraftPersistence(),
+      // Read by a view that follows changes while hidden; an older view
+      // ignores it.
+      hiddenFollowMs,
     });
   let modes;
   const views = {
@@ -762,7 +824,223 @@ async function fixturePage({
           attributes: true,
         });
     });
+  // Return phase: bug changes on the in-page hub. Each change gives the next
+  // bug not yet changed in this page a new title, a change-log row and a
+  // work_item_updated feed event, so the rows to check are distinct.
+  const bugs = items.filter((x) => x.kind === "bug");
+  let bugCursor = 0;
+  const changedTitles = new Map();
+  const bugChange = () => {
+    const item = bugs[(bugCursor++ * 7) % bugs.length];
+    item.revision++;
+    item.title = `Synthetic work item ${item.seq} changed ${bugCursor}`;
+    item.updatedAt = new Date().toISOString();
+    changeLog.push([++changeSeq, item.id]);
+    changedTitles.set(item.id, item.title);
+    eventLog.set(++eventSeq, {
+      seq: eventSeq,
+      taskId: item.taskId,
+      kind: "work_item_updated",
+      agentId: "",
+      text: item.title,
+      data: { itemId: item.id, kind: item.kind, revision: item.revision },
+      by: { node: "workspace", user: "fixture" },
+      createdAt: "2026-10-30T10:00:00Z",
+    });
+    for (const wake of waiters) wake();
+    waiters.clear();
+    return item;
+  };
+  // count changes spread evenly over ms.
+  const spread = async (count, ms) => {
+    for (let i = 0; i < count; i++) {
+      await sleep(ms / count);
+      bugChange();
+    }
+  };
+  const statusText = () =>
+    document.querySelector("#mode-view [data-items-search-status]")
+      ?.textContent || "";
+  const loadingShown = () =>
+    /Loading/.test(statusText()) ||
+    !!document.querySelector("#mode-view [data-view-shell]") ||
+    /Loading/.test(
+      document.querySelector("#mode-view .work-items-empty")?.textContent || "",
+    );
+  // A current list: every changed bug shows its last title, every bug has a
+  // row, and no loading text is on screen.
+  const current = (expected) => {
+    if (loadingShown()) return false;
+    if (document.querySelectorAll(ROW_SELECTOR).length !== bugs.length)
+      return false;
+    for (const [id, title] of expected) {
+      const row = document.querySelector(
+        `#mode-view [data-work-item="${id}"] .work-item-title`,
+      );
+      if (row?.textContent !== title) return false;
+    }
+    return true;
+  };
+  const until = (test, timeoutMs = 120000) =>
+    new Promise((resolve) => {
+      const t0 = performance.now();
+      const check = () => {
+        if (test()) {
+          const at = performance.now();
+          requestAnimationFrame(() =>
+            setTimeout(
+              () => resolve({ seen: at, painted: performance.now() }),
+              0,
+            ),
+          );
+          return true;
+        }
+        return false;
+      };
+      if (check()) return;
+      const observer = new MutationObserver(() => {
+        if (check()) done();
+      });
+      const timer = setInterval(() => {
+        if (check()) done();
+        else if (performance.now() - t0 > timeoutMs) {
+          done();
+          resolve({ seen: -1, painted: -1 });
+        }
+      }, 50);
+      const done = () => {
+        observer.disconnect();
+        clearInterval(timer);
+      };
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+      });
+    });
+  const ROW_SELECTOR = "#mode-view .work-item";
   window.qa = {
+    // R: open Bugs and let it complete, change sessionChanges bugs over
+    // sessionMs while it is visible, switch to Board, change absenceChanges
+    // bugs over absenceMs, then switch back and time the first painted row
+    // and the first painted current list.
+    async returnTrip(sessionChanges, sessionMs, absenceChanges, absenceMs) {
+      document.querySelector('header [data-mode="bugs"]').click();
+      const loaded = await until(() => current(changedTitles));
+      if (loaded.painted < 0) throw new Error("first load never completed");
+      await sleep(1000);
+      await window.qa.idle();
+      await spread(sessionChanges, sessionMs);
+      const caughtUp = await until(() => current(changedTitles), 30000);
+      await sleep(500);
+      await window.qa.idle();
+      document.querySelector('header [data-mode="board"]').click();
+      const hiddenFrom = log.length,
+        hiddenAt = performance.now(),
+        resetsFrom = stats.resets;
+      await spread(absenceChanges, absenceMs);
+      const hidden = log.slice(hiddenFrom);
+      const hiddenChangesReads = hidden.filter(
+        (entry) => entry.route === "work-items changes",
+      ).length;
+      const hiddenPageReads = hidden.filter(
+        (entry) => entry.route === "work-items",
+      ).length;
+      const hiddenResets = stats.resets - resetsFrom;
+      const logFrom = log.length,
+        readsFrom = reads.length,
+        returnResetsFrom = stats.resets;
+      const expected = new Map(changedTitles);
+      const t0 = performance.now();
+      document.querySelector('header [data-mode="bugs"]').click();
+      const [row, fresh] = await Promise.all([
+        until(() => !!document.querySelector(ROW_SELECTOR)),
+        until(() => current(expected)),
+      ]);
+      await sleep(3000);
+      const net = log.slice(logFrom);
+      const viewReads = reads.slice(readsFrom);
+      return {
+        sessionCaughtUp: caughtUp.painted >= 0,
+        hiddenMs: t0 - hiddenAt,
+        hiddenChangesReads,
+        hiddenPageReads,
+        hiddenResets,
+        firstRowMs: row.painted < 0 ? -1 : row.painted - t0,
+        currentMs: fresh.painted < 0 ? -1 : fresh.painted - t0,
+        pageReads: viewReads.length,
+        networkPageReads: viewReads.filter((read) => read.network).length,
+        savedPageReads: viewReads.filter((read) => !read.network).length,
+        changesReads: net.filter(
+          (entry) => entry.route === "work-items changes",
+        ).length,
+        resets: stats.resets - returnResetsFrom,
+        changedTotal: changedTitles.size,
+        rows: document.querySelectorAll(ROW_SELECTOR).length,
+      };
+    },
+    // k4: from a complete visible Bugs list, change the first project's
+    // goal and send a work_item_updated event. The view's follow reads the
+    // projects, finds them changed and renders the whole view, all rows, from
+    // memory. Measured from the listTasks answer carrying the new goal to the
+    // frame after the new list is in the DOM.
+    async renderProbe(count) {
+      document.querySelector('header [data-mode="bugs"]').click();
+      if ((await until(() => current(changedTitles))).painted < 0)
+        throw new Error("probe load never completed");
+      await sleep(1000);
+      await window.qa.idle();
+      const out = [];
+      for (let n = 0; n < count; n++) {
+        const list = document.querySelector("#mode-view .work-items-list");
+        list.dataset.probe = String(n);
+        const goal = `Probe goal ${n} ${Math.random()}`;
+        tasks[0].goal = goal;
+        eventLog.set(++eventSeq, {
+          seq: eventSeq,
+          taskId: tasks[0].id,
+          kind: "work_item_updated",
+          agentId: "",
+          text: "probe",
+          data: {},
+          by: { node: "workspace", user: "fixture" },
+          createdAt: "2026-10-30T10:00:00Z",
+        });
+        for (const wake of waiters) wake();
+        waiters.clear();
+        const shown = await until(() => {
+          const next = document.querySelector("#mode-view .work-items-list");
+          return (
+            next &&
+            next.dataset.probe === undefined &&
+            next.querySelectorAll(".work-item").length === bugs.length
+          );
+        }, 30000);
+        // The render waits for both reads of its follow: the anchor is the
+        // later of the new projects answer and the last changes answer
+        // before the new list.
+        const answer = taskReads.find((read) => read.goal === goal);
+        const changesEnd = Math.max(
+          0,
+          ...log
+            .filter(
+              (entry) =>
+                entry.route === "work-items changes" &&
+                entry.end &&
+                entry.end <= shown.seen,
+            )
+            .map((entry) => entry.end),
+        );
+        out.push(
+          shown.painted < 0 || !answer
+            ? -1
+            : shown.painted - Math.max(answer.end, changesEnd),
+        );
+        await sleep(700);
+      }
+      return out;
+    },
     // P3: click the tab, wait for the first painted row, keep counting for
     // settleMs, then summarize every request and listWorkItems read.
     async firstRow(mode, selector, settleMs) {
@@ -1023,6 +1301,70 @@ async function measureRefresh(browser, origin, engine, pageMs) {
   return out;
 }
 
+// R: one fresh context per sample, so every sample starts from a cold
+// first load, as the owner's session does.
+async function measureReturn(browser, origin, engine, pageMs) {
+  const out = [];
+  const options = {
+    latency: RETURN_RTT,
+    pageMs,
+    backlog: 0,
+    refreshMs: REFRESH_MS,
+    hiddenFollowMs: Math.round(REFRESH_MS / TIME_SCALE),
+  };
+  const wallMs = (minutes) => (minutes * 60000) / TIME_SCALE;
+  const changes = (minutes) => Math.round((minutes * RATE) / 60);
+  for (const session of SESSIONS)
+    for (const absence of ABSENCES)
+      for (let s = 0; s < RETURN_SAMPLES; s++) {
+        const { context, page, errors } = await openPage(
+          browser,
+          origin,
+          options,
+        );
+        try {
+          const result = await page.evaluate(
+            (args) => window.qa.returnTrip(...args),
+            [
+              changes(session),
+              wallMs(session),
+              changes(absence),
+              wallMs(absence),
+            ],
+          );
+          out.push({
+            engine,
+            session,
+            absence,
+            sample: s,
+            sessionChanges: changes(session),
+            absenceChanges: changes(absence),
+            ...result,
+            errors: [...errors],
+          });
+          console.error(
+            `${engine} return S=${session} A=${absence} #${s}: first row ${r(result.firstRowMs)} ms, current ${r(result.currentMs)} ms, page reads ${result.networkPageReads} network + ${result.savedPageReads} saved, changes ${result.changesReads}, resets ${result.resets}, hidden changes reads ${result.hiddenChangesReads}`,
+          );
+        } finally {
+          await context.close();
+        }
+      }
+  let probe = [];
+  if (RENDER_PROBES > 0) {
+    const { context, page } = await openPage(browser, origin, options);
+    try {
+      probe = await page.evaluate(
+        (count) => window.qa.renderProbe(count),
+        RENDER_PROBES,
+      );
+      console.error(`${engine} render probe ms: ${probe.map(r).join(", ")}`);
+    } finally {
+      await context.close();
+    }
+  }
+  return { cases: out, probe: { engine, ms: probe } };
+}
+
 const r = (n) => Math.round(n);
 const kb = (n) => (n / 1024).toFixed(0);
 function printFirstRow(rows) {
@@ -1065,6 +1407,28 @@ function printRefresh(rows) {
   }
   return lines.join("\n");
 }
+function printReturn(rows) {
+  const lines = [
+    "| Engine | Visible session min (changes) | Absence min (changes) | First row ms (med / max) | Current list ms (med / max) | Page reads on return: network + saved (med) | Changes reads on return (med) | Resets on return (total) | Changes reads while hidden (med) | Samples |",
+    "|---|---|---|---|---|---|---|---|---|---|",
+  ];
+  const groups = new Map();
+  for (const row of rows) {
+    const key = [row.engine, row.session, row.absence].join("|");
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  for (const list of groups.values()) {
+    const [x] = list;
+    const m = (f) => median(list.map(f));
+    const first = list.map((y) => y.firstRowMs),
+      fresh = list.map((y) => y.currentMs);
+    lines.push(
+      `| ${x.engine} | ${x.session} (${x.sessionChanges}) | ${x.absence} (${x.absenceChanges}) | ${r(median(first))} / ${r(max(first))} | ${r(median(fresh))} / ${r(max(fresh))} | ${m((y) => y.networkPageReads)} + ${m((y) => y.savedPageReads)} | ${m((y) => y.changesReads)} | ${list.reduce((a, y) => a + y.resets, 0)} | ${m((y) => y.hiddenChangesReads)} | ${list.length} |`,
+    );
+  }
+  return lines.join("\n");
+}
 function printHub(hub) {
   const lines = [
     "| Kind | Page | Items | KiB | ms (med / max of runs) |",
@@ -1100,7 +1464,7 @@ if (results.hub && !process.env.MEASURE_PAGE_MS) {
   pageMs = Math.round(median(times));
 }
 results.pageMs = pageMs;
-if (PHASES.has("first") || PHASES.has("refresh")) {
+if (PHASES.has("first") || PHASES.has("refresh") || PHASES.has("return")) {
   const server = await createServer({
     configFile: false,
     cacheDir: viteCacheDir(import.meta.url),
@@ -1135,6 +1499,8 @@ if (PHASES.has("first") || PHASES.has("refresh")) {
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
   results.first = [];
   results.refresh = [];
+  results.return = [];
+  results.renderProbe = [];
   try {
     for (const engine of ENGINES) {
       const browser = await engine.launch();
@@ -1148,6 +1514,16 @@ if (PHASES.has("first") || PHASES.has("refresh")) {
           results.refresh.push(
             ...(await measureRefresh(browser, origin, name, pageMs)),
           );
+        if (PHASES.has("return")) {
+          const { cases, probe } = await measureReturn(
+            browser,
+            origin,
+            name,
+            pageMs,
+          );
+          results.return.push(...cases);
+          results.renderProbe.push(probe);
+        }
       } finally {
         await browser.close();
       }
@@ -1161,8 +1537,23 @@ if (PHASES.has("first") || PHASES.has("refresh")) {
   } finally {
     await server.close();
   }
-  console.log(`\n## P3 first row (work-items page delay ${pageMs} ms + RTT)\n`);
-  if (results.first.length) console.log(printFirstRow(results.first));
+  if (results.first.length) {
+    console.log(
+      `\n## P3 first row (work-items page delay ${pageMs} ms + RTT)\n`,
+    );
+    console.log(printFirstRow(results.first));
+  }
+  if (results.return.length) {
+    console.log(
+      `\n## R return to Bugs (rate ${RATE} distinct bugs/hour, time scale ${TIME_SCALE}x, RTT ${RETURN_RTT}, page delay ${pageMs} ms)\n`,
+    );
+    console.log(printReturn(results.return));
+    for (const probe of results.renderProbe)
+      if (probe.ms.length)
+        console.log(
+          `\nRender probe ${probe.engine}: median ${r(median(probe.ms))} ms, max ${r(max(probe.ms))} ms, n=${probe.ms.length} (${probe.ms.map(r).join(", ")})`,
+        );
+  }
   if (results.refresh.length) {
     console.log(
       `\n## P4 background refresh (${REFRESH_SECONDS} s, event every ${LIVE_EVENT_MS} ms, RTT 80)\n`,
