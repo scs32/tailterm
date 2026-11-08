@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { exampleTeam } from "../client/team-examples.js";
 import { teamLaunchPlan } from "../client/team-launch-plan.js";
 import { MAX_AGENT_PROMPT_BYTES } from "../shared/tmux-command.js";
+import { MAX_WORK_CONTEXT_BYTES } from "../shared/work-context.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const task = "tsk_1111111111111111",
@@ -188,4 +191,192 @@ test("a small-change launch has three members, lead first, in TailOS and the CLI
   // A feature is refused at queue admission; the planner itself only needs
   // the kind, so it still resolves the same three seats.
   assert.equal(uiPlan(context, "small").length, 3);
+});
+
+// wi_9db258bd5c7d929e: the queue runner prepares the work context itself
+// through the embedded plan.mjs. These tests serve a synthetic item from an
+// in-process fake hub (never a live item) and run plan.mjs asynchronously,
+// because spawnSync would block the event loop the fake hub answers on.
+const hubTask = "tsk_3333333333333333",
+  hubItem = "wi_4444444444444444";
+const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+const syntheticRevision = (revision) => ({
+  itemId: hubItem,
+  taskId: hubTask,
+  kind: "bug",
+  title: `Synthetic revision ${revision}`,
+  description: `Revision ${revision} scope: 中文 <>&"'\\ text.`,
+  status: "open",
+  priority: "high",
+  itemSeq: 9,
+  revision,
+  scopeRevision: revision,
+  createdAt: "2026-11-01T00:00:00Z",
+  updatedAt: `2026-11-0${revision}T00:00:00Z`,
+  attributionKind: "shared_workspace_claim",
+  changeKind: revision === 1 ? "created" : "updated",
+  provenance: "native",
+});
+const syntheticLink = (seq, itemRevision, text, extra = {}) => ({
+  itemRevision,
+  revisionCoverage: "verified",
+  ...extra,
+  message: {
+    seq,
+    taskId: hubTask,
+    from: { agentId: "agt_5555555555555555", node: "fixture", user: "owner" },
+    text,
+    ...(extra.relationship && {
+      workItems: [
+        { itemTaskId: hubTask, itemId: hubItem, itemRevision, relationship: "primary" },
+      ],
+    }),
+    envelope: { kind: "notice", subject: `Synthetic message ${seq}` },
+    createdAt: `2026-11-02T00:${String(seq % 60).padStart(2, "0")}:00Z`,
+  },
+});
+// The order is seq 20 at revision 3; the source is seq 10.
+function syntheticItem(extraLinks = []) {
+  const revisions = [1, 2, 3].map(syntheticRevision);
+  const links = [
+    syntheticLink(10, 1, "Source: 中文 intake <b>&amp;</b> \"quoted\" 'single' back\\slash", { source: true }),
+    syntheticLink(14, 1, "Earlier evidence with emoji 🙂 and tab\there", { relationship: "primary" }),
+    syntheticLink(17, 2, "Scope amendment: 日本語 ✓", { relationship: "primary" }),
+    syntheticLink(20, 3, "WORK ORDER for the synthetic item", { relationship: "primary" }),
+    syntheticLink(23, 3, "Plan: <script>alert(1)</script> & done", { relationship: "primary" }),
+    syntheticLink(26, 3, "Result:  line separator and \u0007 bell", { relationship: "primary" }),
+    ...extraLinks,
+  ];
+  return {
+    current: revisions[2],
+    revisions,
+    gaps: [],
+    links,
+    coverage: {
+      complete: true,
+      observedCurrentRevision: 3,
+      latestMaterializedRevision: 3,
+      snapshotCount: 3,
+      gapCount: 0,
+      conversationLinks: "explicit_only",
+      explicitMessageCount: links.length,
+      sourceMessageCount: 1,
+      dispatchCount: 0,
+    },
+  };
+}
+// The bundle exactly as client/work-item-context.js built it on 9b28d602.
+const fullBundleFor = (fixture) => ({
+  version: 1,
+  itemTaskId: hubTask,
+  itemId: hubItem,
+  itemRevision: 3,
+  workOrderMessage: { taskId: hubTask, seq: 20 },
+  history: {
+    revision: fixture.current,
+    revisions: fixture.revisions,
+    gaps: fixture.gaps,
+    messages: fixture.links,
+    coverage: fixture.coverage,
+  },
+});
+function page(values, url, field, coverage) {
+  const after = Number(url.searchParams.get("after") || 0);
+  const limit = Number(url.searchParams.get("limit") || 64);
+  const next = after + limit < values.length ? after + limit : 0;
+  return {
+    [field]: values.slice(after, after + limit),
+    ...(next && { nextAfter: next }),
+    ...(coverage && { coverage }),
+  };
+}
+async function withFakeHub(fixture, run) {
+  const base = `/v1/tasks/${hubTask}/work-items/${hubItem}`;
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, "http://fixture");
+    let body;
+    if (url.pathname === base) body = fixture.current;
+    else if (url.pathname === base + "/revisions")
+      body = page(fixture.revisions, url, "revisions", fixture.coverage);
+    else if (url.pathname.startsWith(base + "/revisions/"))
+      body = fixture.revisions.find(
+        (revision) => revision.revision === Number(url.pathname.split("/").pop()),
+      );
+    else if (url.pathname === base + "/history-gaps")
+      body = page(fixture.gaps, url, "gaps");
+    else if (url.pathname === base + "/messages")
+      body = page(fixture.links, url, "links", fixture.coverage);
+    else if (url.pathname === base + "/order-scope")
+      body = {
+        taskId: hubTask,
+        itemId: hubItem,
+        itemRevision: 3,
+        orderMessageSeq: 20,
+        scopeRevision: 3,
+      };
+    res.writeHead(body ? 200 : 404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(body || { error: "not found" }));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  try {
+    return await run(`http://127.0.0.1:${server.address().port}`);
+  } finally {
+    await new Promise((done) => server.close(done));
+  }
+}
+const preparedPlan = (fixture) =>
+  withFakeHub(
+    fixture,
+    (hub) =>
+      new Promise((done, fail) => {
+        const child = spawn(process.execPath, ["--input-type=module", "-e", source]);
+        let stdout = "",
+          stderr = "";
+        child.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
+        child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+        child.on("error", fail);
+        child.on("close", (status) => done({ status, stdout, stderr }));
+        child.stdin.end(
+          JSON.stringify({
+            hub,
+            task: hubTask,
+            item: hubItem,
+            revision: 3,
+            order: 20,
+            template: "planned",
+            cwd: root,
+            host: "fixture",
+            handler,
+          }),
+        );
+      }),
+  );
+const preparedBundle = async (fixture) => {
+  const cli = await preparedPlan(fixture);
+  assert.equal(cli.status, 0, cli.stderr);
+  return JSON.stringify(JSON.parse(cli.stdout).itemRouting.workContextBundle);
+};
+
+// Captured on 9b28d6029d1f8ce8c3bed61295cff36815253788, before the bounded rule.
+const UNDER_LIMIT_BUNDLE_SHA256 =
+  "e27681f152b97308cc5db7baf87e8b057d3325d21e1b97bedf753a483aceb4da";
+test("an item under the context limit prepares the same bytes as before the bounded rule", async () => {
+  const fixture = syntheticItem();
+  const bundle = await preparedBundle(fixture);
+  assert.equal(bundle, JSON.stringify(fullBundleFor(fixture)));
+  assert.equal(sha256(bundle), UNDER_LIMIT_BUNDLE_SHA256);
+});
+
+test("a bundle of exactly the context limit is prepared in full, unbounded", async () => {
+  const pad = (text) => syntheticLink(29, 3, text, { relationship: "primary" });
+  const unpadded = Buffer.byteLength(
+    JSON.stringify(fullBundleFor(syntheticItem([pad("")]))),
+  );
+  const fixture = syntheticItem([pad("x".repeat(MAX_WORK_CONTEXT_BYTES - unpadded))]);
+  const bundle = await preparedBundle(fixture);
+  assert.equal(Buffer.byteLength(bundle), MAX_WORK_CONTEXT_BYTES);
+  assert.equal(bundle, JSON.stringify(fullBundleFor(fixture)));
+  const parsed = JSON.parse(bundle);
+  assert.equal(parsed.history.coverage.bounded, undefined);
+  assert.equal(parsed.history.messageReferences, undefined);
 });
