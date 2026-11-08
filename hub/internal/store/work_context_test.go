@@ -268,6 +268,23 @@ func TestAgentWorkItemContextBoundedBundle(t *testing.T) {
 	missing := reference(evidence[1])
 	missing.Seq = evidence[2].Seq + 1000
 	orderReference := reference(order)
+	unlinkedMessage, err := s.PostMessage(ctx, task.ID, api.PostMessageRequest{Text: "Same-task message not linked to the item"}, by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTask, err := s.CreateTask(ctx, api.CreateTaskRequest{Name: "Other project"}, by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherMessage, err := s.PostMessage(ctx, otherTask.ID, api.PostMessageRequest{Text: "Another project's message"}, by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlinkedReference := func(message api.Message) api.WorkContextMessageReference {
+		digest := sha256.Sum256([]byte(message.Text))
+		return api.WorkContextMessageReference{ItemRevision: item.Revision, RevisionCoverage: "verified", TaskID: message.TaskID, Seq: message.Seq,
+			From: message.From, Subject: message.Text, CreatedAt: message.CreatedAt, TextBytes: int64(len(message.Text)), TextSha256: hex.EncodeToString(digest[:])}
+	}
 	for _, tc := range []struct {
 		name   string
 		bundle json.RawMessage
@@ -284,6 +301,11 @@ func TestAgentWorkItemContextBoundedBundle(t *testing.T) {
 		{"text-digest-mismatch", build(evidence[2:], []api.WorkContextMessageReference{refs[0], badDigest}, nil), api.ErrConflict},
 		{"text-bytes-mismatch", build(evidence[2:], []api.WorkContextMessageReference{refs[0], badBytes}, nil), api.ErrConflict},
 		{"missing-message", build(evidence[2:], []api.WorkContextMessageReference{refs[0], missing}, nil), api.ErrConflict},
+		{"dropped-link", build(evidence[2:], refs[:1], func(_, b map[string]any) { b["referenceMessageCount"] = 1 }), api.ErrConflict},
+		{"duplicate-reference", build(evidence[2:], append(refs, refs[1]), nil), api.ErrInvalid},
+		{"reference-also-in-full", build(evidence[1:], refs, nil), api.ErrInvalid},
+		{"unlinked-reference", build(evidence[2:], append(refs, unlinkedReference(unlinkedMessage)), nil), api.ErrConflict},
+		{"cross-task-reference", build(evidence[2:], append(refs, unlinkedReference(otherMessage)), nil), api.ErrConflict},
 		{"complete-history-not-over-limit", build(evidence[2:], refs, func(_, b map[string]any) { b["completeHistoryBytes"] = maxAgentWorkItemContextBytes }), api.ErrInvalid},
 		{"references-without-bounded", build(evidence[2:], refs, func(h, _ map[string]any) { delete(h["coverage"].(map[string]any), "bounded") }), api.ErrInvalid},
 		{"no-references", build(evidence, nil, nil), api.ErrInvalid},
