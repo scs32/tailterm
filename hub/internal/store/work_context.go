@@ -82,20 +82,88 @@ func validateBoundedContext(req *api.AgentWorkItemRequest, history preparedConte
 		len(references) < 1 {
 		return api.ErrInvalid
 	}
-	for _, reference := range references {
-		if !api.ValidID(reference.TaskID, "tsk") || reference.Seq < 1 || reference.TextBytes < 0 || !validSHA256Hex(reference.TextSha256) {
+	carried := make(map[api.MessageReference]bool, len(history.Messages)+len(references))
+	for _, link := range history.Messages {
+		key := api.MessageReference{TaskID: link.Message.TaskID, Seq: link.Message.Seq}
+		if carried[key] {
 			return api.ErrInvalid
 		}
-		if reference.TaskID == req.WorkOrderMessage.TaskID && reference.Seq == req.WorkOrderMessage.Seq {
+		carried[key] = true
+	}
+	for _, reference := range references {
+		key := api.MessageReference{TaskID: reference.TaskID, Seq: reference.Seq}
+		if key == req.WorkOrderMessage {
 			return workItemConflict("work-order message must be carried in full, not by reference")
 		}
+		if !api.ValidID(reference.TaskID, "tsk") || reference.Seq < 1 || reference.TextBytes < 0 || !validSHA256Hex(reference.TextSha256) || carried[key] {
+			return api.ErrInvalid
+		}
+		carried[key] = true
 	}
 	return nil
 }
 
-// checkBoundedContextReferences requires every message carried by reference
-// to exist with exactly the cited text.
-func checkBoundedContextReferences(q queryRower, ctx context.Context, references []api.WorkContextMessageReference) error {
+// checkBoundedContextReferences runs at admission for a bounded bundle. Every
+// message carried by reference must be linked to the item (its source, a
+// creation-time link or a same-task audit link) and exist with exactly the
+// cited text. No source or creation-time link may be dropped: each one whose
+// seq is at or below the highest seq the bundle carries for its task must be
+// carried, in full or by reference. Those links are fixed once their message
+// exists, so a frozen plan's bundle still admits on retry while newer linked
+// messages arrive; a live total count would refuse it.
+func checkBoundedContextReferences(q queryRower, ctx context.Context, req *api.AgentWorkItemRequest, history preparedContextHistory) error {
+	references := history.MessageReferences
+	if history.Coverage.Bounded == nil {
+		return nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT task_id,source_message_seq,1 FROM work_items WHERE task_id=? AND id=? AND source_message_seq>0
+UNION ALL
+SELECT message_task_id,message_seq,1 FROM message_work_item_links WHERE item_task_id=? AND item_id=?
+UNION ALL
+SELECT l.message_task_id,l.message_seq,0 FROM message_audit_links l JOIN message_audit_states s ON s.message_task_id=l.message_task_id AND s.message_seq=l.message_seq
+WHERE l.item_task_id=? AND l.item_id=? AND l.message_task_id=l.item_task_id`, req.ItemTaskID, req.ItemID, req.ItemTaskID, req.ItemID, req.ItemTaskID, req.ItemID)
+	if err != nil {
+		return err
+	}
+	linked := map[api.MessageReference]bool{} // true: source or creation-time link
+	for rows.Next() {
+		var key api.MessageReference
+		var fixed bool
+		if err := rows.Scan(&key.TaskID, &key.Seq, &fixed); err != nil {
+			rows.Close()
+			return err
+		}
+		linked[key] = linked[key] || fixed
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	carried := map[api.MessageReference]bool{}
+	newest := map[string]int64{}
+	carry := func(key api.MessageReference) {
+		carried[key] = true
+		if key.Seq > newest[key.TaskID] {
+			newest[key.TaskID] = key.Seq
+		}
+	}
+	for _, link := range history.Messages {
+		carry(api.MessageReference{TaskID: link.Message.TaskID, Seq: link.Message.Seq})
+	}
+	for _, reference := range references {
+		key := api.MessageReference{TaskID: reference.TaskID, Seq: reference.Seq}
+		if _, ok := linked[key]; !ok {
+			return workItemConflict(fmt.Sprintf("message %d carried by reference is not linked to this item", reference.Seq))
+		}
+		carry(key)
+	}
+	for key, fixed := range linked {
+		if fixed && !carried[key] && key.Seq <= newest[key.TaskID] {
+			return workItemConflict(fmt.Sprintf("linked message %d is neither in full nor by reference", key.Seq))
+		}
+	}
 	for _, reference := range references {
 		message, err := loadMessage(q, ctx, reference.TaskID, reference.Seq)
 		if errors.Is(err, api.ErrNotFound) {
@@ -207,7 +275,7 @@ func validateAgentWorkItemRequest(q queryRower, ctx context.Context, targetTaskI
 	if !linked {
 		return 0, "", workItemConflict("work-order message is not linked to the selected work item")
 	}
-	if err := checkBoundedContextReferences(q, ctx, envelope.History.MessageReferences); err != nil {
+	if err := checkBoundedContextReferences(q, ctx, req, envelope.History); err != nil {
 		return 0, "", err
 	}
 	if err := requireConfirmedTeamOrder(ctx, q, req.ItemTaskID, req.ItemID, req.ItemRevision, req.WorkOrderMessage.Seq); err != nil {

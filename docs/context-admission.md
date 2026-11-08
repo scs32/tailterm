@@ -8,8 +8,10 @@ refused. This changes the "complete history, never truncate" rule of
 is dropped silently, and an item at or under the limit gets byte-identical
 bundles to before (pinned by a golden test in `tests/team-launch-plan.test.js`).
 
-**When it applies.** The queue runner's embedded `plan.mjs` calls
-`prepareWorkItemContext(client, input, { bounded: true })`. Only when
+**When it applies.** The embedded `plan.mjs` calls
+`prepareWorkItemContext(client, input, { bounded: true })`. Both the queue
+runner and `tt team launch` run it (`hub/cmd/tt/team.go`, `teamplan.Run`), so
+both launch an oversized item with a bounded bundle. Only when
 `JSON.stringify` of the complete bundle is over 524,288 bytes does it call
 `boundWorkContext` (`shared/work-context.js`). The browser's single-session
 launch leaves `bounded` off and still refuses an oversized item with the
@@ -28,7 +30,9 @@ the rest are carried by reference. The rule is deterministic (no clock,
 randomness or extra hub reads), so a retry of the same identity prepares the
 same bytes. If the mandatory part plus every reference still passes the budget,
 preparation fails with a distinct "too large even for a bounded launch bundle"
-error naming the counts; no partial bundle is produced.
+error naming the counts; no partial bundle is produced. A reference costs
+about 300 to 500 bytes, so that refusal starts at roughly 1,000 linked
+messages, fewer when the revisions themselves are large.
 
 **Shape.** The bundle `version` stays 1, and an unbounded bundle has no new
 keys. `history.messages` holds the full links in their original page order.
@@ -59,7 +63,17 @@ at most the budget, `completeHistoryBytes` over the limit, the digest 64
 lowercase hex characters, `fullMessageCount` equal to the full links and
 `referenceMessageCount` equal to the references (at least one). The order must
 be in full and never by reference. At admission every reference's message must
-exist with exactly `textBytes` and `textSha256`. The binding's
+exist with exactly `textBytes` and `textSha256`, and must be linked to the
+item (its source, a creation-time link or a same-task audit link); no
+`(taskId, seq)` may appear twice across `messages` and `messageReferences`.
+No link is dropped: every source or creation-time link whose seq is at or below
+the highest seq the bundle carries for its task must be carried, in full or by
+reference. The hub does not compare against the item's live link count,
+because a frozen plan's bundle is reused for every member and for
+partial-launch retries while the team keeps posting linked messages; links
+below the newest carried seq never change, so a retry still admits. Not
+detected: dropping only the newest links, or every message of one task. The
+binding's
 `contextDigest` is recorded as before, and the full history stays readable
 through the existing revision and message routes.
 
