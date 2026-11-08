@@ -14,7 +14,8 @@ import (
 )
 
 // Keep the complete prepared bundle and generated launch prompt bounded.
-// Nothing is truncated; launching oversized immutable histories is unsupported.
+// Nothing is truncated: an oversized history is admitted only as a bounded
+// bundle whose other messages are carried by digest-checked reference.
 const maxAgentWorkItemContextBytes = api.MaxAgentWorkItemContextBytes
 
 // preparedContextEnvelope is the narrow integration boundary for the accepted
@@ -30,45 +31,119 @@ type preparedContextEnvelope struct {
 }
 
 type preparedContextHistory struct {
-	Revision  api.WorkItemRevision      `json:"revision"`
-	Revisions []api.WorkItemRevision    `json:"revisions"`
-	Gaps      []api.HistoryGap          `json:"gaps"`
-	Messages  []api.WorkItemMessageLink `json:"messages"`
-	Coverage  api.HistoryCoverage       `json:"coverage"`
+	Revision          api.WorkItemRevision              `json:"revision"`
+	Revisions         []api.WorkItemRevision            `json:"revisions"`
+	Gaps              []api.HistoryGap                  `json:"gaps"`
+	Messages          []api.WorkItemMessageLink         `json:"messages"`
+	MessageReferences []api.WorkContextMessageReference `json:"messageReferences"`
+	Coverage          preparedContextCoverage           `json:"coverage"`
+}
+
+// The hub's coverage plus the bounded block a bounded bundle appends to it.
+type preparedContextCoverage struct {
+	api.HistoryCoverage
+	Bounded *api.WorkContextBounds `json:"bounded"`
 }
 
 func validatePreparedContextBundle(req *api.AgentWorkItemRequest) error {
+	_, err := parsePreparedContextBundle(req)
+	return err
+}
+
+func validSHA256Hex(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// validateBoundedContext checks a bounded bundle's shape (wi_9db258bd5c7d929e,
+// rule newest-first-v1): it is legal only for a complete history over the
+// limit, within the budget, with counts matching what it carries and the order
+// in full. Each reference's text digest is checked against the stored message
+// by checkBoundedContextReferences at admission.
+func validateBoundedContext(req *api.AgentWorkItemRequest, history preparedContextHistory) error {
+	bounds, references := history.Coverage.Bounded, history.MessageReferences
+	if bounds == nil {
+		if len(references) > 0 {
+			return api.ErrInvalid
+		}
+		return nil
+	}
+	if bounds.Rule != api.BoundedWorkContextRule || bounds.LimitBytes != api.MaxAgentWorkItemContextBytes ||
+		bounds.BudgetBytes != api.BoundedWorkContextBytes || int64(len(req.ContextBundle)) > bounds.BudgetBytes ||
+		bounds.CompleteHistoryBytes <= bounds.LimitBytes || !validSHA256Hex(bounds.CompleteHistorySha256) ||
+		bounds.FullMessageCount != int64(len(history.Messages)) || bounds.ReferenceMessageCount != int64(len(references)) ||
+		len(references) < 1 {
+		return api.ErrInvalid
+	}
+	for _, reference := range references {
+		if !api.ValidID(reference.TaskID, "tsk") || reference.Seq < 1 || reference.TextBytes < 0 || !validSHA256Hex(reference.TextSha256) {
+			return api.ErrInvalid
+		}
+		if reference.TaskID == req.WorkOrderMessage.TaskID && reference.Seq == req.WorkOrderMessage.Seq {
+			return workItemConflict("work-order message must be carried in full, not by reference")
+		}
+	}
+	return nil
+}
+
+// checkBoundedContextReferences requires every message carried by reference
+// to exist with exactly the cited text.
+func checkBoundedContextReferences(q queryRower, ctx context.Context, references []api.WorkContextMessageReference) error {
+	for _, reference := range references {
+		message, err := loadMessage(q, ctx, reference.TaskID, reference.Seq)
+		if errors.Is(err, api.ErrNotFound) {
+			return workItemConflict(fmt.Sprintf("message %d carried by reference does not exist", reference.Seq))
+		}
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256([]byte(message.Text))
+		if int64(len(message.Text)) != reference.TextBytes || hex.EncodeToString(digest[:]) != reference.TextSha256 {
+			return workItemConflict(fmt.Sprintf("message %d carried by reference does not match its stored text", reference.Seq))
+		}
+	}
+	return nil
+}
+
+func parsePreparedContextBundle(req *api.AgentWorkItemRequest) (*preparedContextEnvelope, error) {
 	if len(req.ContextBundle) > maxAgentWorkItemContextBytes {
-		return api.ErrContextLimit
+		return nil, api.ErrContextLimit
 	}
 	if !utf8.Valid(req.ContextBundle) || !api.ValidID(req.ItemTaskID, "tsk") || !api.ValidID(req.ItemID, "wi") || req.ItemRevision < 1 ||
 		!api.ValidID(req.WorkOrderMessage.TaskID, "tsk") || req.WorkOrderMessage.Seq < 1 || req.WorkOrderMessage.TaskID != req.ItemTaskID ||
 		(req.ReplacesAgentID != "" && !api.ValidID(req.ReplacesAgentID, "agt")) || len(req.ContextBundle) == 0 {
-		return api.ErrInvalid
+		return nil, api.ErrInvalid
 	}
 	var envelope preparedContextEnvelope
 	if err := json.Unmarshal(req.ContextBundle, &envelope); err != nil || envelope.Version != 1 ||
 		envelope.ItemTaskID != req.ItemTaskID || envelope.ItemID != req.ItemID || envelope.ItemRevision != req.ItemRevision || envelope.WorkOrderMessage != req.WorkOrderMessage {
-		return api.ErrInvalid
+		return nil, api.ErrInvalid
 	}
 	exact := envelope.History.Revision
 	if exact.TaskID != req.ItemTaskID || exact.ItemID != req.ItemID || exact.Revision != req.ItemRevision ||
 		exact.AttributionKind != "shared_workspace_claim" ||
 		(exact.Provenance != "native" && exact.Provenance != "reconstructed_change_log" && exact.Provenance != "current_row_checkpoint") ||
 		envelope.History.Coverage.ObservedCurrentRevision != req.ItemRevision || envelope.History.Coverage.ConversationLinks != "explicit_only" {
-		return api.ErrInvalid
+		return nil, api.ErrInvalid
 	}
 	seenExact := false
 	previousRevision := int64(0)
 	for _, revision := range envelope.History.Revisions {
 		if revision.TaskID != req.ItemTaskID || revision.ItemID != req.ItemID || revision.Revision <= previousRevision || revision.Revision > req.ItemRevision {
-			return api.ErrInvalid
+			return nil, api.ErrInvalid
 		}
 		previousRevision = revision.Revision
 		seenExact = seenExact || revision.Revision == req.ItemRevision
 	}
 	if !seenExact {
-		return api.ErrInvalid
+		return nil, api.ErrInvalid
 	}
 	orderInBundle := false
 	for _, link := range envelope.History.Messages {
@@ -77,9 +152,12 @@ func validatePreparedContextBundle(req *api.AgentWorkItemRequest) error {
 		}
 	}
 	if !orderInBundle {
-		return workItemConflict("work-order message is absent from the prepared explicit history")
+		return nil, workItemConflict("work-order message is absent from the prepared explicit history")
 	}
-	return nil
+	if err := validateBoundedContext(req, envelope.History); err != nil {
+		return nil, err
+	}
+	return &envelope, nil
 }
 
 // validateAgentWorkItemRequest also resolves this binding's persisted
@@ -100,7 +178,8 @@ func validateAgentWorkItemRequest(q queryRower, ctx context.Context, targetTaskI
 	if req == nil {
 		return 0, "", nil
 	}
-	if err := validatePreparedContextBundle(req); err != nil {
+	envelope, err := parsePreparedContextBundle(req)
+	if err != nil {
 		return 0, "", err
 	}
 	if req.ItemTaskID == targetTaskID {
@@ -127,6 +206,9 @@ func validateAgentWorkItemRequest(q queryRower, ctx context.Context, targetTaskI
 	linked := len(order.WorkItems) == 1 && order.WorkItems[0].ItemTaskID == req.ItemTaskID && order.WorkItems[0].ItemID == req.ItemID && order.WorkItems[0].Relationship == "primary"
 	if !linked {
 		return 0, "", workItemConflict("work-order message is not linked to the selected work item")
+	}
+	if err := checkBoundedContextReferences(q, ctx, envelope.History.MessageReferences); err != nil {
+		return 0, "", err
 	}
 	if err := requireConfirmedTeamOrder(ctx, q, req.ItemTaskID, req.ItemID, req.ItemRevision, req.WorkOrderMessage.Seq); err != nil {
 		return 0, "", err

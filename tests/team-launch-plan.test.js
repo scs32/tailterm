@@ -9,7 +9,12 @@ import { dirname, resolve } from "node:path";
 import { exampleTeam } from "../client/team-examples.js";
 import { teamLaunchPlan } from "../client/team-launch-plan.js";
 import { MAX_AGENT_PROMPT_BYTES } from "../shared/tmux-command.js";
-import { MAX_WORK_CONTEXT_BYTES } from "../shared/work-context.js";
+import {
+  BOUNDED_WORK_CONTEXT_BYTES,
+  MAX_WORK_CONTEXT_BYTES,
+} from "../shared/work-context.js";
+import { prepareWorkItemContext } from "../client/work-item-context.js";
+import { createHubClient } from "../client/hub-client.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const task = "tsk_1111111111111111",
@@ -236,8 +241,10 @@ const syntheticLink = (seq, itemRevision, text, extra = {}) => ({
   },
 });
 // The order is seq 20 at revision 3; the source is seq 10.
-function syntheticItem(extraLinks = []) {
+function syntheticItem(extraLinks = [], { revisionPad = "" } = {}) {
   const revisions = [1, 2, 3].map(syntheticRevision);
+  if (revisionPad)
+    for (const revision of revisions) revision.description += revisionPad;
   const links = [
     syntheticLink(10, 1, "Source: 中文 intake <b>&amp;</b> \"quoted\" 'single' back\\slash", { source: true }),
     syntheticLink(14, 1, "Earlier evidence with emoji 🙂 and tab\there", { relationship: "primary" }),
@@ -379,4 +386,130 @@ test("a bundle of exactly the context limit is prepared in full, unbounded", asy
   const parsed = JSON.parse(bundle);
   assert.equal(parsed.history.coverage.bounded, undefined);
   assert.equal(parsed.history.messageReferences, undefined);
+});
+
+// About 270 links of about 3 KB, current-revision links interleaved by seq
+// with older ones so the revision-first order is observable.
+const oversizedLinks = () =>
+  Array.from({ length: 270 }, (_, index) => {
+    const seq = 100 + index;
+    const itemRevision = seq % 3 === 0 ? 3 : (seq % 3) ;
+    return syntheticLink(
+      seq,
+      itemRevision,
+      `Message ${seq}: ` + "中文 evidence <>&\"' ".repeat(150),
+      { relationship: "primary" },
+    );
+  });
+const READ_WITH =
+  "Messages in history.messageReferences are not in this bundle. Read one in full with tt inbox --seq N when its taskId is this project's; otherwise ask the database handler.";
+
+test("an item with about 800 KiB of linked messages prepares a bounded bundle", async () => {
+  const fixture = syntheticItem(oversizedLinks());
+  const complete = JSON.stringify(fullBundleFor(fixture));
+  assert.ok(Buffer.byteLength(complete) > 780 * 1024, `fixture is ${Buffer.byteLength(complete)} bytes`);
+  const serialized = await preparedBundle(fixture);
+  const size = Buffer.byteLength(serialized);
+  assert.ok(size <= BOUNDED_WORK_CONTEXT_BYTES, `bounded bundle is ${size} bytes`);
+  const bundle = JSON.parse(serialized);
+  const { history } = bundle;
+  assert.deepEqual(history.revision, fixture.current);
+  assert.deepEqual(history.revisions, fixture.revisions);
+  assert.deepEqual(history.gaps, fixture.gaps);
+  const fullSeqs = history.messages.map((link) => link.message.seq);
+  const referenceSeqs = history.messageReferences.map((reference) => reference.seq);
+  assert.ok(fullSeqs.includes(20), "the order is in full");
+  assert.ok(fullSeqs.includes(10), "the source is in full");
+  assert.ok(!referenceSeqs.includes(20) && !referenceSeqs.includes(10));
+  // Every input link appears exactly once, full links unchanged and in page order.
+  assert.deepEqual(
+    [...fullSeqs, ...referenceSeqs].sort((a, b) => a - b),
+    fixture.links.map((link) => link.message.seq).sort((a, b) => a - b),
+  );
+  const bySeq = new Map(fixture.links.map((link) => [link.message.seq, link]));
+  assert.deepEqual(history.messages, fixture.links.filter((link) => fullSeqs.includes(link.message.seq)));
+  assert.deepEqual(referenceSeqs, fixture.links.map((link) => link.message.seq).filter((seq) => referenceSeqs.includes(seq)));
+  for (const reference of history.messageReferences) {
+    const link = bySeq.get(reference.seq);
+    assert.deepEqual(reference, {
+      itemRevision: link.itemRevision,
+      revisionCoverage: "verified",
+      relationship: "primary",
+      taskId: hubTask,
+      seq: reference.seq,
+      from: link.message.from,
+      kind: "notice",
+      subject: `Synthetic message ${reference.seq}`,
+      createdAt: link.message.createdAt,
+      textBytes: Buffer.byteLength(link.message.text),
+      textSha256: sha256(link.message.text),
+    });
+  }
+  const { bounded, ...hubCoverage } = history.coverage;
+  assert.deepEqual(hubCoverage, fixture.coverage);
+  assert.deepEqual(bounded, {
+    rule: "newest-first-v1",
+    limitBytes: MAX_WORK_CONTEXT_BYTES,
+    budgetBytes: BOUNDED_WORK_CONTEXT_BYTES,
+    completeHistoryBytes: Buffer.byteLength(complete),
+    completeHistorySha256: sha256(complete),
+    readWith: READ_WITH,
+    fullMessageCount: history.messages.length,
+    referenceMessageCount: history.messageReferences.length,
+  });
+  assert.match(bounded.readWith, /tt inbox --seq N/);
+  // newest-first-v1: current-revision links by seq descending, then the
+  // rest, in full up to the first that does not fit.
+  const candidates = fixture.links
+    .filter((link) => link.message.seq !== 10 && link.message.seq !== 20)
+    .sort(
+      (a, b) =>
+        (a.itemRevision === 3 ? 0 : 1) - (b.itemRevision === 3 ? 0 : 1) ||
+        b.message.seq - a.message.seq,
+    );
+  const chosen = fullSeqs.filter((seq) => seq !== 10 && seq !== 20).length;
+  assert.ok(chosen > 0 && chosen < candidates.length);
+  assert.deepEqual(
+    candidates.slice(0, chosen).map((link) => link.message.seq).sort((a, b) => a - b),
+    fullSeqs.filter((seq) => seq !== 10 && seq !== 20).sort((a, b) => a - b),
+  );
+  assert.ok(
+    candidates.slice(0, chosen).some((link) => link.itemRevision !== 3),
+    "the selection reaches older revisions after every current one",
+  );
+  const next = candidates[chosen];
+  const nextReference = history.messageReferences.find((reference) => reference.seq === next.message.seq);
+  assert.ok(
+    size + Buffer.byteLength(JSON.stringify(next)) - Buffer.byteLength(JSON.stringify(nextReference)) >
+      BOUNDED_WORK_CONTEXT_BYTES + 2,
+    "the next candidate does not fit",
+  );
+});
+
+test("an oversized item prepares the same bounded bytes on retry and is still refused unbounded", async () => {
+  const fixture = syntheticItem(oversizedLinks());
+  assert.equal(await preparedBundle(fixture), await preparedBundle(fixture));
+  await withFakeHub(fixture, async (hub) => {
+    const client = createHubClient({ baseURL: hub, fetchImpl: (url, init) => fetch(url, init) });
+    await assert.rejects(
+      prepareWorkItemContext(client, {
+        itemTaskId: hubTask,
+        itemId: hubItem,
+        itemRevision: 3,
+        workOrderMessage: { taskId: hubTask, seq: 20 },
+      }),
+      /exceeds the 512 KiB session-context limit.*currently unsupported.*no context was truncated/,
+    );
+  });
+});
+
+test("an item too large even for a bounded bundle is refused with its counts and no plan", async () => {
+  const fixture = syntheticItem(oversizedLinks(), { revisionPad: "r".repeat(160 * 1024) });
+  const cli = await preparedPlan(fixture);
+  assert.notEqual(cli.status, 0);
+  assert.equal(cli.stdout, "");
+  assert.match(
+    cli.stderr,
+    /too large even for a bounded launch bundle: 3 revisions, 2 messages in full and 274 by reference need \d+ bytes, over the 458752-byte budget\. .*no context was truncated/,
+  );
 });

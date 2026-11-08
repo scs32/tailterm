@@ -28,6 +28,12 @@ const (
 	MaxWait                  = 30 * time.Second
 	MaxLimit                 = 200
 
+	// wi_9db258bd5c7d929e: a queue launch whose complete explicit history
+	// passes MaxAgentWorkItemContextBytes carries a bounded bundle under this
+	// budget (shared/work-context.js BOUNDED_WORK_CONTEXT_BYTES).
+	BoundedWorkContextBytes = MaxAgentWorkItemContextBytes - 64*1024
+	BoundedWorkContextRule  = "newest-first-v1"
+
 	// One verification plan or receipt save. A full approved matrix receipt
 	// (69 checks, up to three attempts each, with log references) is about
 	// 76 KB, over the shared MaxBody.
@@ -253,6 +259,38 @@ type Message struct {
 	Envelope         *Envelope           `json:"envelope,omitempty"`
 	Source           *MessageSource      `json:"source,omitempty"`
 	CreatedAt        time.Time           `json:"createdAt"`
+}
+
+// WorkContextBounds is history.coverage.bounded in a prepared work-item
+// context bundle: present only when the complete explicit history passed the
+// limit and some linked messages are carried by reference. It is not part of
+// any history API response.
+type WorkContextBounds struct {
+	Rule                  string `json:"rule"`
+	LimitBytes            int64  `json:"limitBytes"`
+	BudgetBytes           int64  `json:"budgetBytes"`
+	CompleteHistoryBytes  int64  `json:"completeHistoryBytes"`
+	CompleteHistorySha256 string `json:"completeHistorySha256"`
+	ReadWith              string `json:"readWith"`
+	FullMessageCount      int64  `json:"fullMessageCount"`
+	ReferenceMessageCount int64  `json:"referenceMessageCount"`
+}
+
+// WorkContextMessageReference is one history.messageReferences entry: a
+// linked message carried by citation and the SHA-256 of its full text.
+type WorkContextMessageReference struct {
+	ItemRevision     int64     `json:"itemRevision"`
+	RevisionCoverage string    `json:"revisionCoverage"`
+	Source           bool      `json:"source,omitempty"`
+	Relationship     string    `json:"relationship,omitempty"`
+	TaskID           string    `json:"taskId"`
+	Seq              int64     `json:"seq"`
+	From             Sender    `json:"from"`
+	Kind             string    `json:"kind"`
+	Subject          string    `json:"subject"`
+	CreatedAt        time.Time `json:"createdAt"`
+	TextBytes        int64     `json:"textBytes"`
+	TextSha256       string    `json:"textSha256"`
 }
 
 type Event struct {
