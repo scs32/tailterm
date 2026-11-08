@@ -1,4 +1,8 @@
-import { serializedWorkContext } from "../shared/work-context.js";
+import {
+  MAX_WORK_CONTEXT_BYTES,
+  boundWorkContext,
+  serializedWorkContext,
+} from "../shared/work-context.js";
 
 async function collectPages(read, field) {
   const values = [];
@@ -52,9 +56,13 @@ export async function assertCurrentWorkOrderScope(
 
 // Build the immutable bundle used at admission from the accepted history
 // interface. No prose, reply chain, recipient or timestamp inference is used.
+// bounded (the queue runner's path) carries an oversized history as a bounded
+// bundle (shared/work-context.js boundWorkContext); the browser launch leaves
+// it off and keeps refusing an oversized history.
 export async function prepareWorkItemContext(
   client,
   { itemTaskId, itemId, itemRevision, workOrderMessage },
+  { bounded = false } = {},
 ) {
   if (
     !/^tsk_[0-9a-f]{16}$/.test(itemTaskId) ||
@@ -122,6 +130,12 @@ export async function prepareWorkItemContext(
       coverage,
     },
   };
+  if (
+    bounded &&
+    new TextEncoder().encode(JSON.stringify(bundle)).byteLength >
+      MAX_WORK_CONTEXT_BYTES
+  )
+    return boundWorkContext(bundle);
   serializedWorkContext(bundle);
   return bundle;
 }

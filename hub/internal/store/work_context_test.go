@@ -174,6 +174,133 @@ func TestAgentWorkItemContextExactBoundaryReadback(t *testing.T) {
 	}
 }
 
+// wi_9db258bd5c7d929e: a bounded bundle (rule newest-first-v1) carries the
+// source and order in full and the other linked messages by reference. The
+// store admits it only when its coverage, counts and reference digests are
+// consistent. Synthetic messages on an isolated store only.
+func TestAgentWorkItemContextBoundedBundle(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "bounded-context.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	by := api.Caller{Node: "fixture", User: "owner"}
+	task, err := s.CreateTask(ctx, api.CreateTaskRequest{Name: "Bounded context"}, by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead, err := s.AddAgent(ctx, task.ID, api.AddAgentRequest{Name: "lead", Host: "fixture", Session: "lead", Runtime: "codex"}, by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := s.PostMessage(ctx, task.ID, api.PostMessageRequest{Text: "Synthetic intake with CJK 界 and escaping <>&"}, by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := s.CreateWorkItem(ctx, task.ID, api.CreateWorkItemRequest{
+		Kind: "bug", Title: "Synthetic oversized history", Description: "revision one", AgentID: lead.ID,
+		SourceMessageSeq: source.Seq, RequestID: "bounded-item",
+	}, by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := contextLinkedMessage(t, s, task, item, "Recorded bounded work order", "bounded-order", nil)
+	orderRef := api.MessageReference{TaskID: task.ID, Seq: order.Seq}
+	var evidence []api.Message
+	for i, text := range []string{"Evidence 界 one <script>&amp;", "Evidence two with quote \" and slash \\", "Evidence three 🙂"} {
+		evidence = append(evidence, contextLinkedMessage(t, s, task, item, text, fmt.Sprintf("bounded-evidence-%d", i), &orderRef))
+	}
+	reference := func(message api.Message) api.WorkContextMessageReference {
+		digest := sha256.Sum256([]byte(message.Text))
+		return api.WorkContextMessageReference{
+			ItemRevision: message.WorkItems[0].ItemRevision, RevisionCoverage: "verified", Relationship: "primary",
+			TaskID: message.TaskID, Seq: message.Seq, From: message.From, Kind: "", Subject: message.Text,
+			CreatedAt: message.CreatedAt, TextBytes: int64(len(message.Text)), TextSha256: hex.EncodeToString(digest[:]),
+		}
+	}
+	// build prepares a bounded bundle with the source, the order and full
+	// messages in full and refs by reference, then lets mutate break it.
+	build := func(full []api.Message, refs []api.WorkContextMessageReference, mutate func(history, bounded map[string]any)) json.RawMessage {
+		t.Helper()
+		history := syntheticHistory(item, append([]api.Message{source, order}, full...)...)
+		var coverage map[string]any
+		raw, _ := json.Marshal(history["coverage"])
+		if err := json.Unmarshal(raw, &coverage); err != nil {
+			t.Fatal(err)
+		}
+		bounded := map[string]any{
+			"rule": "newest-first-v1", "limitBytes": maxAgentWorkItemContextBytes, "budgetBytes": maxAgentWorkItemContextBytes - 64*1024,
+			"completeHistoryBytes": maxAgentWorkItemContextBytes + 1000, "completeHistorySha256": strings.Repeat("ab", 32),
+			"readWith":         "Messages in history.messageReferences are not in this bundle. Read one in full with tt inbox --seq N when its taskId is this project's; otherwise ask the database handler.",
+			"fullMessageCount": 2 + len(full), "referenceMessageCount": len(refs),
+		}
+		coverage["bounded"] = bounded
+		history["coverage"] = coverage
+		history["messageReferences"] = refs
+		if mutate != nil {
+			mutate(history, bounded)
+		}
+		return syntheticPreparedContext(t, item, orderRef, history)
+	}
+	admit := func(name string, bundle json.RawMessage) (api.Agent, error) {
+		return s.AddAgent(ctx, task.ID, api.AddAgentRequest{Name: name, Host: "fixture", Session: name, Runtime: "codex", WorkItem: &api.AgentWorkItemRequest{
+			ItemTaskID: task.ID, ItemID: item.ID, ItemRevision: item.Revision, WorkOrderMessage: orderRef, ContextBundle: bundle,
+		}}, by)
+	}
+	refs := []api.WorkContextMessageReference{reference(evidence[0]), reference(evidence[1])}
+
+	bundle := build(evidence[2:], refs, nil)
+	worker, err := admit("bounded-worker", bundle)
+	if err != nil {
+		t.Fatalf("consistent bounded bundle refused: %v", err)
+	}
+	stored, err := s.GetAgentWorkItemContext(ctx, task.ID, worker.ID, worker.RunID)
+	digest := sha256.Sum256(bundle)
+	if err != nil || !bytes.Equal(stored.Bundle, bundle) || stored.Binding.ContextDigest != hex.EncodeToString(digest[:]) {
+		t.Fatalf("bounded readback changed: %+v err=%v", stored.Binding, err)
+	}
+
+	badDigest := reference(evidence[1])
+	badDigest.TextSha256 = strings.Repeat("0", 64)
+	badBytes := reference(evidence[1])
+	badBytes.TextBytes++
+	missing := reference(evidence[1])
+	missing.Seq = evidence[2].Seq + 1000
+	orderReference := reference(order)
+	for _, tc := range []struct {
+		name   string
+		bundle json.RawMessage
+		want   error
+	}{
+		{"wrong-full-count", build(evidence[2:], refs, func(_, b map[string]any) { b["fullMessageCount"] = 4 }), api.ErrInvalid},
+		{"wrong-reference-count", build(evidence[2:], refs, func(_, b map[string]any) { b["referenceMessageCount"] = 1 }), api.ErrInvalid},
+		{"order-only-by-reference", build(evidence[2:], append(refs, orderReference), func(h, b map[string]any) {
+			links := h["messages"].([]api.WorkItemMessageLink)
+			h["messages"] = append([]api.WorkItemMessageLink{links[0]}, links[2:]...)
+			b["fullMessageCount"], b["referenceMessageCount"] = 2, 3
+		}), api.ErrConflict},
+		{"order-also-by-reference", build(evidence[2:], append(refs, orderReference), nil), api.ErrConflict},
+		{"text-digest-mismatch", build(evidence[2:], []api.WorkContextMessageReference{refs[0], badDigest}, nil), api.ErrConflict},
+		{"text-bytes-mismatch", build(evidence[2:], []api.WorkContextMessageReference{refs[0], badBytes}, nil), api.ErrConflict},
+		{"missing-message", build(evidence[2:], []api.WorkContextMessageReference{refs[0], missing}, nil), api.ErrConflict},
+		{"complete-history-not-over-limit", build(evidence[2:], refs, func(_, b map[string]any) { b["completeHistoryBytes"] = maxAgentWorkItemContextBytes }), api.ErrInvalid},
+		{"references-without-bounded", build(evidence[2:], refs, func(h, _ map[string]any) { delete(h["coverage"].(map[string]any), "bounded") }), api.ErrInvalid},
+		{"no-references", build(evidence, nil, nil), api.ErrInvalid},
+		{"unknown-rule", build(evidence[2:], refs, func(_, b map[string]any) { b["rule"] = "oldest-first" }), api.ErrInvalid},
+		{"over-budget", build(evidence[2:], refs, func(h, _ map[string]any) { h["padding"] = strings.Repeat("x", maxAgentWorkItemContextBytes-64*1024) }), api.ErrInvalid},
+		{"over-limit", build(evidence[2:], refs, func(h, _ map[string]any) { h["padding"] = strings.Repeat("x", maxAgentWorkItemContextBytes) }), api.ErrContextLimit},
+	} {
+		if _, err := admit(tc.name, tc.bundle); !errors.Is(err, tc.want) {
+			t.Errorf("%s: admission error = %v, want %v", tc.name, err, tc.want)
+		}
+	}
+	agents, err := s.ListAgents(ctx, task.ID)
+	if err != nil || len(agents) != 2 {
+		t.Fatalf("refused bounded admissions left records: %d %v", len(agents), err)
+	}
+}
+
 // authorIntentAndBind authors the durable pre-admission allocation intent a
 // fresh parented member/extra binding now requires (independent review
 // #2300/#2771/#2840/#2916 finding 5) -- as the given author, who must be
