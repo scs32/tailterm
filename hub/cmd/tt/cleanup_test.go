@@ -52,7 +52,15 @@ func TestCleanupStopsOnlyOwnedClosedTaskAndRetriesReceipt(t *testing.T) {
 			http.Error(w, "offline", 503)
 			return
 		}
-		json.NewEncoder(w).Encode(api.TaskDetail{Task: task, Agents: []api.Agent{a}})
+		switch r.URL.Path {
+		case "/v1/tasks/" + task.ID + "/agents/" + a.ID:
+			json.NewEncoder(w).Encode(a)
+		case "/v1/tasks":
+			json.NewEncoder(w).Encode(api.TaskList{Tasks: []api.Task{task}})
+		default:
+			t.Errorf("unexpected read %s", r.URL.Path)
+			http.Error(w, "unexpected read", 500)
+		}
 	}))
 	defer server.Close()
 	e := env{hub: server.URL}
@@ -372,7 +380,12 @@ func TestCleanupKeepsHubTransportFaultTyped(t *testing.T) {
 					json.NewEncoder(w).Encode(a)
 					return
 				}
-				json.NewEncoder(w).Encode(api.TaskDetail{Task: task, Agents: []api.Agent{a}})
+				if r.URL.Path != "/v1/tasks/"+task.ID+"/agents/"+a.ID {
+					t.Errorf("unexpected read %s", r.URL.Path)
+					http.Error(w, "unexpected read", 500)
+					return
+				}
+				json.NewEncoder(w).Encode(a)
 			}))
 			defer srv.Close()
 			e := env{hub: srv.URL}
@@ -403,5 +416,224 @@ func TestCleanupKeepsHubTransportFaultTyped(t *testing.T) {
 				t.Fatalf("session left or receipt missing: %d receipts", posts)
 			}
 		})
+	}
+}
+
+// slowProjectHub is a stub hub for wi_e78c7fd30288f610 whose project detail,
+// GET /v1/tasks/{id}, answers only after the member cleanup's 3 s client has
+// given up, the way the 4.4 MB project read did. Its agent and task list
+// reads, and receipts, answer at once. It counts the project reads.
+type slowProjectHub struct {
+	t       *testing.T
+	mu      sync.Mutex
+	task    api.Task
+	agents  []api.Agent
+	project int
+	reads   []string
+	acks    map[string]int
+}
+
+func (h *slowProjectHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	base := "/v1/tasks/" + h.task.ID
+	if r.Method == "GET" {
+		h.reads = append(h.reads, r.URL.Path)
+	}
+	switch {
+	case r.Method == "GET" && r.URL.Path == base:
+		h.project++
+		h.mu.Unlock()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+		h.mu.Lock()
+		json.NewEncoder(w).Encode(api.TaskDetail{Task: h.task, Agents: h.agents})
+	case r.Method == "GET" && r.URL.Path == "/v1/tasks":
+		json.NewEncoder(w).Encode(api.TaskList{Tasks: []api.Task{h.task}})
+	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, base+"/agents/"):
+		id := strings.TrimPrefix(r.URL.Path, base+"/agents/")
+		for _, a := range h.agents {
+			if a.ID == id {
+				json.NewEncoder(w).Encode(a)
+				return
+			}
+		}
+		http.Error(w, "agent not found", http.StatusNotFound)
+	case r.Method == "POST" && strings.HasPrefix(r.URL.Path, base+"/agents/") && strings.HasSuffix(r.URL.Path, "/cleanup"):
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, base+"/agents/"), "/cleanup")
+		var req api.CleanupRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		for i := range h.agents {
+			if h.agents[i].ID == id {
+				if req.RunID != h.agents[i].RunID {
+					h.t.Errorf("receipt for run %s, want %s", req.RunID, h.agents[i].RunID)
+				}
+				if h.acks == nil {
+					h.acks = map[string]int{}
+				}
+				h.acks[id]++
+				h.agents[i].CleanupDone = req.Error == ""
+				json.NewEncoder(w).Encode(h.agents[i])
+				return
+			}
+		}
+		http.Error(w, "agent not found", http.StatusNotFound)
+	default:
+		h.t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		http.Error(w, "unexpected", 500)
+	}
+}
+
+// wi_e78c7fd30288f610 z1: a project detail slower than the 3 s client no
+// longer stops cleanup. A selected closed agent with no session and a closed
+// agent's owned session, with no selection, both record their receipts, and
+// neither pass reads the project detail. A selected id the hub does not know
+// is still "Agent is not registered". tmux runs on an isolated socket.
+func TestCleanupRecordsReceiptsWhenTheProjectReadIsSlow(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux unavailable")
+	}
+	previous := minCommandTimeout
+	minCommandTimeout = productionMinCommandTimeout
+	t.Cleanup(func() { minCommandTimeout = previous })
+	t.Setenv("TT_TMUX_SOCKET", "tt-cleanup-slow-"+strings.TrimPrefix(api.NewID("agt"), "agt_"))
+	t.Setenv("TAILTERM_RELAY_STATE", t.TempDir())
+	ctx := context.Background()
+	defer startupTmux(ctx, "kill-server")
+	task := api.Task{ID: api.NewID("tsk"), Status: api.TaskOpen}
+	absent := api.Agent{ID: api.NewID("agt"), TaskID: task.ID, RunID: api.NewID("run"), Session: "gone", Status: api.AgentClosed}
+	owned := api.Agent{ID: api.NewID("agt"), TaskID: task.ID, RunID: api.NewID("run"), Session: "owned", Status: api.AgentClosed}
+	hub := &slowProjectHub{t: t, task: task, agents: []api.Agent{absent, owned}}
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+	e := env{hub: srv.URL}
+	if _, err := startupTmux(ctx, "new-session", "-d", "-s", "owned", "-e", "TAILTERM_HUB="+e.hub, "-e", "TAILTERM_TASK="+task.ID, "-e", "TAILTERM_AGENT="+owned.ID, "-e", "TAILTERM_RUN="+owned.RunID, "sleep 300"); err != nil {
+		t.Fatal(err)
+	}
+
+	// --agents for a closed agent with no session.
+	result, err := cleanupSessions(ctx, e, task.ID, []string{absent.ID})
+	if err != nil || result.Confirmed != 1 || len(result.Errors) != 0 || hub.acks[absent.ID] != 1 {
+		t.Fatalf("selected absent agent: %+v %v, receipts %v", result, err, hub.acks)
+	}
+	if _, err := startupTmux(ctx, "has-session", "-t", "=owned"); err != nil {
+		t.Fatal("a selected pass stopped another agent's session")
+	}
+
+	// The owned session of a closed agent, with no selection, as the relay runs it.
+	result, err = cleanupSessions(ctx, e, "", nil)
+	if err != nil || result.Confirmed != 1 || len(result.Errors) != 0 || hub.acks[owned.ID] != 1 {
+		t.Fatalf("owned session: %+v %v, receipts %v", result, err, hub.acks)
+	}
+	if _, err := startupTmux(ctx, "has-session", "-t", "=owned"); err == nil {
+		t.Fatal("the closed agent's owned session survived")
+	}
+
+	// An id the hub does not know keeps today's text.
+	result, err = cleanupSessions(ctx, e, task.ID, []string{api.NewID("agt")})
+	if err != nil || result.Confirmed != 0 || len(result.Errors) != 1 || result.Errors[0] != "Agent is not registered" {
+		t.Fatalf("unknown agent: %+v %v", result, err)
+	}
+	if hub.project != 0 {
+		t.Fatalf("cleanup read the project detail %d times: %v", hub.project, hub.reads)
+	}
+}
+
+// wi_e78c7fd30288f610 z2/z4: the task's status is read, from the task list,
+// only for an owned session of an older run, and the older run is stopped
+// only once the task is closed. A session whose agent the hub does not know
+// is skipped. The owner helper's session is never stopped and never
+// acknowledged, now checked against a real agent answer.
+func TestCleanupReadsTaskStatusOnlyForAnOlderRun(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux unavailable")
+	}
+	t.Setenv("TT_TMUX_SOCKET", "tt-cleanup-older-"+strings.TrimPrefix(api.NewID("agt"), "agt_"))
+	t.Setenv("TAILTERM_RELAY_STATE", t.TempDir())
+	ctx := context.Background()
+	defer startupTmux(ctx, "kill-server")
+	task := api.Task{ID: api.NewID("tsk"), Status: api.TaskOpen}
+	worker := api.Agent{ID: api.NewID("agt"), TaskID: task.ID, RunID: api.NewID("run"), Session: "worker", Status: api.AgentClosed}
+	helper := api.Agent{ID: api.NewID("agt"), TaskID: task.ID, RunID: api.NewID("run"), Session: "owner", Role: api.AgentRoleOwnerHelper, Status: api.AgentClosed}
+	hub := &slowProjectHub{t: t, task: task, agents: []api.Agent{worker, helper}}
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+	e := env{hub: srv.URL}
+	session := func(name, agent, run string, extra ...string) {
+		t.Helper()
+		args := append([]string{"new-session", "-d", "-s", name}, extra...)
+		args = append(args, "-e", "TAILTERM_HUB="+e.hub, "-e", "TAILTERM_TASK="+task.ID, "-e", "TAILTERM_AGENT="+agent, "-e", "TAILTERM_RUN="+run, "sleep 300")
+		if _, err := startupTmux(ctx, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alive := func(name string) bool {
+		_, err := startupTmux(ctx, "has-session", "-t", "="+name)
+		return err == nil
+	}
+	taskReads := func() int {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		n := 0
+		for _, r := range hub.reads {
+			if r == "/v1/tasks" {
+				n++
+			}
+		}
+		return n
+	}
+	session("older", worker.ID, api.NewID("run"))
+	session("stranger", api.NewID("agt"), api.NewID("run"))
+	session("owner", helper.ID, helper.RunID, "-e", "TAILTERM_ROLE=owner_helper")
+	// An older build's record for the helper's session, with no role.
+	sessions, err := localSessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sessions {
+		if s.Name == "owner" {
+			s.Role = ""
+			if err := writePrivateJSON(s.path(), s); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Open task: the older run stays, read from the task list once.
+	result, err := cleanupSessions(ctx, e, "", nil)
+	if err != nil || result.Confirmed != 0 || len(result.Errors) != 0 {
+		t.Fatalf("open task: %+v %v", result, err)
+	}
+	if !alive("older") || !alive("stranger") || !alive("owner") || taskReads() != 1 {
+		t.Fatalf("open task stopped a session or read the task list %d times: %v", taskReads(), hub.reads)
+	}
+	// No older run: no task status read.
+	before := taskReads()
+	if _, err := cleanupSessions(ctx, e, task.ID, []string{helper.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if taskReads() != before || !alive("owner") {
+		t.Fatalf("helper pass read the task list or stopped the helper: %v", hub.reads)
+	}
+
+	// Closed task: the older run goes, with no receipt for it; the stranger
+	// and the helper stay.
+	hub.mu.Lock()
+	hub.task.Status = api.TaskClosed
+	hub.mu.Unlock()
+	result, err = cleanupSessions(ctx, e, "", nil)
+	if err != nil || len(result.Errors) != 0 {
+		t.Fatalf("closed task: %+v %v", result, err)
+	}
+	if alive("older") || !alive("stranger") || !alive("owner") {
+		t.Fatal("closed task: wrong sessions stopped")
+	}
+	if len(hub.acks) != 0 || hub.project != 0 {
+		t.Fatalf("receipts %v, project reads %d", hub.acks, hub.project)
+	}
+	if paths, _ := filepath.Glob(filepath.Join(relayDir(), "*.session.json")); len(paths) != 2 {
+		t.Fatalf("records %v: want the stranger's and the helper's legacy record", paths)
 	}
 }
