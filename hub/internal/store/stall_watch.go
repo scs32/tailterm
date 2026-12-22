@@ -94,6 +94,7 @@ const (
 	stallActivityMembersExited = "members-exited"
 	stallCloseLeadLive         = "lead-live"
 	stallCloseMemberLive       = "member-live"
+	stallCloseAccepted         = "accepted"
 
 	stallHelperSubject    = "The owner helper has gone quiet while it owes the owner"
 	stallTeamSubject      = "A running team has gone quiet"
@@ -428,6 +429,9 @@ type stallTeam struct {
 	host    *hostPlace
 	lifts   stallLifts // project resume; hold released or shared-path wait closed
 	members []stallAgent
+	// accepted is a saved queue acceptance: the entry only awaits its
+	// release, and its team may close, so it has no missing lead.
+	accepted bool
 	// lead is the item's lead run as item_team_leads names it while the
 	// entry runs, live or not; nil when no running lead row exists.
 	lead *stallLead
@@ -547,9 +551,12 @@ func stallWaitsOf(raw string) []stallOpenWait {
 // bound (lead-exited), or no lead is bound and every member bound since the
 // admission exited or closed (members-exited). The clock starts at the
 // latest of the admission, the project's last resume and the exit, when the
-// hub recorded it. No wait, hold or member's work moves it.
+// hub recorded it. No wait, hold or member's work moves it. An entry with a
+// saved acceptance awaits only its release, after which the team is closed
+// on purpose, so it never has a missing lead.
 func (t *stallTeam) leaderless() (string, time.Time) {
 	switch {
+	case t.accepted:
 	case t.lead.exited():
 		return stallActivityLeadExited, latest(t.admission, t.lifts.resumed, t.lead.at)
 	case t.lead == nil && len(t.members) == 0 && len(t.gone) > 0:
@@ -830,7 +837,7 @@ func loadStallViews(ctx context.Context, q queryRower, task string) (map[string]
  CASE WHEN a.id IS NULL THEN 0 ELSE `+stallObligationsSQL+` END,COALESCE(p.wait_ended_at,''),CASE WHEN a.id IS NULL THEN '' ELSE `+stallAnsweredSQL+` END,`+stallResumedSQL+`,
  (SELECT COALESCE(MAX(h.resolved_at),'') FROM team_queue_budget_holds h WHERE h.task_id=e.task_id AND h.entry_id=e.id AND h.state<>'held'),
  (SELECT COALESCE(MAX(w.closed_at),'') FROM team_queue_waits w WHERE w.task_id=e.task_id AND w.entry_id=e.id AND w.state NOT IN ('waiting','met','orphaned')),
- `+stallLeadSQL+`,`+stallGoneSQL+`,`+stallWaitsSQL+`
+ `+stallLeadSQL+`,`+stallGoneSQL+`,`+stallWaitsSQL+`,e.acceptance_json<>''
  FROM team_queue_entries e JOIN tasks t ON t.id=e.task_id
  LEFT JOIN agent_work_item_bindings b ON b.item_task_id=e.task_id AND b.item_id=e.item_id
  LEFT JOIN agents a ON a.id=b.agent_id AND a.run_id=b.run_id AND a.role='' AND a.status NOT IN ('closed','exited','retired')
@@ -844,9 +851,9 @@ func loadStallViews(ctx context.Context, q queryRower, task string) (map[string]
 	for rows.Next() {
 		var a stallAgent
 		var id, entry, item, created, admitted, gate, hostSet, hostReason, seen, bound, payload, worked, waited, answered, resumed, released, cleared, lead, gone, waits string
-		var waiting, held bool
+		var waiting, held, accepted bool
 		if err := rows.Scan(&id, &entry, &item, &created, &admitted, &waiting, &gate, &hostSet, &hostReason, &held, &a.id, &a.name, &a.runID, &a.status, &seen, &bound, &a.contextSeq, &a.state, &payload, &worked, &a.decisions,
-			&a.obligations, &waited, &answered, &resumed, &released, &cleared, &lead, &gone, &waits); err != nil {
+			&a.obligations, &waited, &answered, &resumed, &released, &cleared, &lead, &gone, &waits, &accepted); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -861,7 +868,7 @@ func loadStallViews(ctx context.Context, q queryRower, task string) (map[string]
 			if team.admission.IsZero() {
 				team.admission = parseTS(created)
 			}
-			team.lead, team.gone, team.waits = stallLeadOf(lead), stallGoneOf(gone, team.admission), stallWaitsOf(waits)
+			team.accepted, team.lead, team.gone, team.waits = accepted, stallLeadOf(lead), stallGoneOf(gone, team.admission), stallWaitsOf(waits)
 			v.teams = append(v.teams, team)
 		}
 		// A run bound before this admission belongs to an earlier team.
@@ -1413,11 +1420,14 @@ func (v *stallView) ended(e stallEpisode, team *stallTeam, now time.Time, reads 
 		return "entry-not-running", nil
 	}
 	// A missing-lead episode ends only when a lead or member is live again,
-	// or its cause changed; any other episode gives way to a missing lead,
-	// which opens its own episode in the same sweep.
+	// its cause changed or the entry's acceptance was saved; any other
+	// episode gives way to a missing lead, which opens its own episode in
+	// the same sweep.
 	cause, _ := team.leaderless()
 	if e.activity == stallActivityLeadExited || e.activity == stallActivityMembersExited {
 		switch {
+		case team.accepted:
+			return stallCloseAccepted, nil
 		case cause == e.activity:
 			return "", nil
 		case cause != "":

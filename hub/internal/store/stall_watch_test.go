@@ -3298,3 +3298,76 @@ func TestStallWatchReplacedLeadNoPage(t *testing.T) {
 		t.Fatalf("%d episodes for a replaced lead", f.episodes())
 	}
 }
+
+// accepted saves the entry's queue acceptance, as the lead's done save does.
+func (f *stallFixture) accepted(entry string) {
+	f.t.Helper()
+	f.exec(`UPDATE team_queue_entries SET acceptance_json='{"commit":"abc"}' WHERE id=?`, entry)
+}
+
+// wi_8063613a8de55520 review b1 (#65222): an entry with a saved acceptance
+// awaits only its release, and its team is closed on purpose, so it has no
+// missing lead: no missing-lead page, and the rule closes no other episode.
+func TestStallWatchAcceptedEntryNoMissingLead(t *testing.T) {
+	root := newStallFixture(t, stallNoon)
+	t.Run("team closed after the done save", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		h := f.helper()
+		f.state(h, "idle")
+		entry := f.entry(0)
+		lead := f.member("lead-a", 0)
+		builder := f.member("builder-a", 0)
+		f.leadOf(lead, 0)
+		f.advance(10 * time.Minute)
+		// The done save, then tt close --team: every member and the lead
+		// row close while the entry still runs until its release.
+		f.accepted(entry)
+		f.exits(lead, api.AgentClosed)
+		f.exits(builder, api.AgentClosed)
+		f.exec(`UPDATE item_team_leads SET state='closed',revision=revision+1 WHERE task_id=? AND item_id=?`, f.task.ID, f.items[0].ID)
+		for i := 0; i < 6; i++ {
+			f.advance(20 * time.Minute)
+			f.none("accepted entry awaiting release, team closed")
+		}
+		if f.episodes() != 0 {
+			t.Fatalf("%d episodes for an accepted entry", f.episodes())
+		}
+	})
+	t.Run("lead closed after the done save", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		h := f.helper()
+		f.state(h, "idle")
+		entry := f.entry(0)
+		lead := f.member("lead-a", 0)
+		builder := f.member("builder-a", 0)
+		f.leadOf(lead, 0)
+		f.state(builder, "working")
+		f.accepted(entry)
+		f.exits(lead, api.AgentClosed)
+		for i := 0; i < 6; i++ {
+			f.advance(20 * time.Minute)
+			f.none("accepted entry, lead row running, lead closed")
+		}
+		if f.episodes() != 0 {
+			t.Fatalf("%d episodes for an accepted entry", f.episodes())
+		}
+	})
+	t.Run("an open missing-lead episode ends on the acceptance", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		h := f.helper()
+		f.state(h, "idle")
+		entry := f.entry(0)
+		lead := f.member("lead-a", 0)
+		builder := f.member("builder-a", 0)
+		f.leadOf(lead, 0)
+		f.state(builder, "working")
+		f.exits(lead, api.AgentExited)
+		f.advance(30 * time.Minute)
+		f.one(stallActionTeam)
+		f.accepted(entry)
+		f.none("the acceptance")
+		f.closed(stallCloseAccepted)
+		f.advance(2 * time.Hour)
+		f.none("accepted entry with a working builder")
+	})
+}
