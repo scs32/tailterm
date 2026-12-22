@@ -3041,3 +3041,260 @@ func TestStallWatchHostWaitHolderGoneWithoutEndPages(t *testing.T) {
 		})
 	}
 }
+
+// leadOf records the agent's run as the item's running lead, as a launch
+// leaves item_team_leads, or moves the row to it as a lead handover does.
+func (f *stallFixture) leadOf(a api.Agent, i int) {
+	f.t.Helper()
+	f.exec(`INSERT INTO item_team_leads(task_id,item_id,agent_id,run_id,state) VALUES(?,?,?,?,'running')
+ ON CONFLICT(task_id,item_id) DO UPDATE SET agent_id=excluded.agent_id,run_id=excluded.run_id,revision=revision+1`, f.task.ID, f.items[i].ID, a.ID, a.RunID)
+}
+
+// exits ends the agent's run now with status, as the relay's exit report
+// does: the roster status and its last event time change, the heartbeat
+// stops.
+func (f *stallFixture) exits(a api.Agent, status string) {
+	f.t.Helper()
+	delete(f.online, a.ID)
+	f.exec(`UPDATE agents SET status=?,last_event_at=? WHERE id=?`, status, ts(f.now()), a.ID)
+}
+
+// checkNoPlannedWait asserts a missing-lead notice never calls its case a
+// planned wait and keeps the four-part text rule.
+func checkNoPlannedWait(t *testing.T, text string) {
+	t.Helper()
+	checkStallText(t, text)
+	if strings.Contains(strings.ToLower(text), "planned wait") || strings.Contains(text, "no incident record is asked for") {
+		t.Fatalf("a missing-lead notice calls its case a planned wait: %s", text)
+	}
+}
+
+// wi_8063613a8de55520 l1, l2 and l4: a running entry whose bound lead run
+// exited, with a live builder, pages after the normal 30 minutes with its own
+// cause, even while a shared-path wait, a host wait and a handler-gated met
+// wait are open. The notice names the lead, its exit time and status and the
+// waits, and asks for the record. A builder post or working report does not
+// end it; a replacement lead does, with no page.
+func TestStallWatchLeadExitedPagesThroughWaits(t *testing.T) {
+	root := newStallFixture(t, stallNoon)
+	t.Run("lead exit with a live builder", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		h := f.helper()
+		f.state(h, "idle")
+		entry := f.entry(0)
+		lead := f.member("lead-a", 0)
+		builder := f.member("builder-a", 0)
+		f.leadOf(lead, 0)
+		f.state(builder, "working")
+		// Every kind of open wait: a planned shared-path wait, a host wait
+		// (planned for its first hour) and a handler-gated met wait.
+		f.wait(entry, "waiting")
+		f.hostWaitOf(entry, 0)
+		f.gateWait(entry, "entry", "tqe_00000000000000bb", "accepted", "met", "handler", 91)
+		f.advance(10 * time.Minute)
+		f.none("the lead is live")
+		f.exits(lead, api.AgentExited)
+		exitAt := f.now()
+		f.advance(30*time.Minute - time.Second)
+		f.post(builder, 0)
+		f.none("29 m 59 s after the lead exited")
+		f.advance(time.Second)
+		_, env, to := f.one(stallActionTeam)
+		if to != h.ID || env.Subject != stallTeamSubject || env.Refs["cause"] != stallActivityLeadExited || env.Refs["lead"] != lead.ID || env.Refs["leadRun"] != lead.RunID ||
+			env.Refs["entry"] != entry || env.Refs["gate"] != "" {
+			t.Fatalf("lead-exited notice to %s refs %v", to, env.Refs)
+		}
+		text := env.Body.Text
+		checkNoPlannedWait(t, text)
+		for _, want := range []string{"The lead of queue entry " + entry, "no replacement lead is bound",
+			"lead-a (agent " + lead.ID + ", run " + lead.RunID + "), whose status is exited since its last event at " + exitAt.Format(time.RFC3339),
+			"no live lead for 30 min, since " + exitAt.Format(time.RFC3339), "Live members: builder-a (working)",
+			"Open waits: ", "entry wait on tqe_other (waiting, until released", "host wait on host admission (waiting, until handler", "reason: a quiet host",
+			"entry wait on tqe_00000000000000bb (met, until accepted", "A wait does not explain a missing lead",
+			"bind a replacement lead or to fail the entry (tt team queue fail --task " + f.task.ID + " --entry " + entry} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("lead-exited notice lacks %q: %s", want, text)
+			}
+		}
+		if f.episodeActivity() != stallActivityLeadExited || f.count(`SELECT count(*) FROM stall_watch_episodes WHERE task_id=? AND run_id=? AND closed_at=''`, f.task.ID, lead.RunID) != 1 {
+			t.Fatalf("episode activity %q", f.episodeActivity())
+		}
+		// The builder's posts and work do not end it, and it pages once.
+		f.post(builder, 0)
+		f.state(builder, "working")
+		f.advance(2 * time.Hour)
+		f.none("the lead-exited episode stays open")
+		if f.open() != 1 {
+			t.Fatalf("%d open episodes", f.open())
+		}
+		// A replacement lead ends it with no notice.
+		lead2 := f.member("lead-b", 0)
+		f.leadOf(lead2, 0)
+		f.none("the replacement lead")
+		f.closed(stallCloseLeadLive)
+	})
+	t.Run("an open ordinary episode gives way", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		h := f.helper()
+		f.state(h, "idle")
+		entry := f.entry(0)
+		lead := f.member("lead-a", 0)
+		f.member("builder-a", 0)
+		f.leadOf(lead, 0)
+		f.advance(30 * time.Minute)
+		f.one(stallActionTeam)
+		// The lead exits under the open quiet episode: it closes and the
+		// missing lead counts its own 30 minutes.
+		f.exits(lead, api.AgentClosed)
+		f.none("the lead just closed")
+		f.closed(stallActivityLeadExited)
+		f.advance(30 * time.Minute)
+		_, env, _ := f.one(stallActionTeam)
+		if env.Refs["cause"] != stallActivityLeadExited || !strings.Contains(env.Body.Text, "whose status is closed since") || !strings.Contains(env.Body.Text, "entry "+entry) {
+			t.Fatalf("closed lead notice: %s", env.Body.Text)
+		}
+		checkNoPlannedWait(t, env.Body.Text)
+	})
+	t.Run("the helper quiet sends it to the owner", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		f.entry(0)
+		lead := f.member("lead-a", 0)
+		f.member("builder-a", 0)
+		f.leadOf(lead, 0)
+		f.exits(lead, api.AgentExited)
+		f.advance(30 * time.Minute)
+		_, env, to := f.one(stallActionTeam)
+		if to != "" || env.Subject != stallTeamOwnerSubject || env.Refs["escalation"] != "owner" || env.Refs["cause"] != stallActivityLeadExited {
+			t.Fatalf("owner lead-exited notice to %q refs %v", to, env.Refs)
+		}
+	})
+	t.Run("an owner pause keeps it quiet", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		h := f.helper()
+		f.state(h, "idle")
+		f.entry(0)
+		lead := f.member("lead-a", 0)
+		f.leadOf(lead, 0)
+		f.exits(lead, api.AgentExited)
+		f.pause()
+		f.advance(2 * time.Hour)
+		f.none("the project is paused")
+		f.resume()
+		f.advance(30*time.Minute - time.Second)
+		f.none("29 m 59 s after the resume")
+		f.advance(time.Second)
+		f.one(stallActionTeam)
+	})
+}
+
+// wi_8063613a8de55520 l3 and l4: an entry whose every member exited is
+// reported the same way. Before this fix such a team had no member in the
+// watch's view and was skipped, which is why tqe_759eb956894a7036 was silent.
+func TestStallWatchEveryMemberExited(t *testing.T) {
+	root := newStallFixture(t, stallNoon)
+	t.Run("no lead row", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		h := f.helper()
+		f.state(h, "idle")
+		entry := f.entry(0)
+		lead := f.member("lead-a", 0)
+		builder := f.member("builder-a", 0)
+		f.gateWait(entry, "entry", "tqe_00000000000000cc", "accepted", "met", "handler", 92)
+		f.exits(builder, api.AgentExited)
+		f.advance(5 * time.Minute)
+		f.exits(lead, api.AgentExited)
+		lastAt := f.now()
+		f.advance(30*time.Minute - time.Second)
+		f.none("29 m 59 s after the last member exited")
+		f.advance(time.Second)
+		_, env, _ := f.one(stallActionTeam)
+		text := env.Body.Text
+		checkNoPlannedWait(t, text)
+		if env.Refs["cause"] != stallActivityMembersExited || env.Refs["lead"] != "" || env.Refs["gate"] != "" {
+			t.Fatalf("members-exited refs %v", env.Refs)
+		}
+		for _, want := range []string{"Every member of the team of queue entry " + entry, "no lead is bound: builder-a (exited), lead-a (exited)",
+			"no live member for 30 min, since " + lastAt.Format(time.RFC3339), "entry wait on tqe_00000000000000cc (met, until accepted", "A wait does not explain a missing lead"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("members-exited notice lacks %q: %s", want, text)
+			}
+		}
+		if f.episodeActivity() != stallActivityMembersExited {
+			t.Fatalf("episode activity %q", f.episodeActivity())
+		}
+		f.advance(3 * time.Hour)
+		f.none("the members-exited episode stays open")
+		// A fresh member ends it; the handler gate, still open, then
+		// judges the team as before and pages in the same sweep.
+		f.member("builder-b", 0)
+		if _, env, _ := f.one(stallActionTeam); env.Refs["gate"] != "entry" || env.Refs["cause"] != "" {
+			t.Fatalf("after a live member: refs %v", env.Refs)
+		}
+		if f.count(`SELECT count(*) FROM stall_watch_episodes WHERE task_id=? AND activity=? AND close_reason=?`, f.task.ID, stallActivityMembersExited, stallCloseMemberLive) != 1 {
+			t.Fatal("the members-exited episode did not close on the live member")
+		}
+	})
+	t.Run("with a lead row", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		h := f.helper()
+		f.state(h, "idle")
+		entry := f.entry(0)
+		lead := f.member("lead-a", 0)
+		builder := f.member("builder-a", 0)
+		f.leadOf(lead, 0)
+		f.hostWaitOf(entry, 0)
+		f.exits(lead, api.AgentExited)
+		f.exits(builder, api.AgentExited)
+		f.advance(30 * time.Minute)
+		_, env, _ := f.one(stallActionTeam)
+		if env.Refs["cause"] != stallActivityLeadExited || !strings.Contains(env.Body.Text, "No member of the team is live.") ||
+			!strings.Contains(env.Body.Text, "host wait on host admission (waiting") {
+			t.Fatalf("all-exited notice with a lead row: %v %s", env.Refs, env.Body.Text)
+		}
+		checkNoPlannedWait(t, env.Body.Text)
+		// The entry stops running: the episode ends.
+		f.exec(`UPDATE team_queue_entries SET state='failed' WHERE id=?`, entry)
+		f.none("the entry failed")
+		f.closed("entry-not-running")
+	})
+	t.Run("an earlier team's exited runs do not count", func(t *testing.T) {
+		f := root.project(t, stallNoon)
+		h := f.helper()
+		f.state(h, "idle")
+		old := f.member("lead-old", 0)
+		f.exits(old, api.AgentExited)
+		f.advance(time.Minute)
+		f.entry(0)
+		f.advance(2 * time.Hour)
+		f.none("no member of this admission ever ran")
+		if f.episodes() != 0 {
+			t.Fatalf("%d episodes", f.episodes())
+		}
+	})
+}
+
+// wi_8063613a8de55520 l4: a lead replaced inside the 30 minutes is no missing
+// lead, so nothing pages while the team works.
+func TestStallWatchReplacedLeadNoPage(t *testing.T) {
+	f := newStallFixture(t, stallNoon)
+	h := f.helper()
+	f.state(h, "idle")
+	f.entry(0)
+	lead := f.member("lead-a", 0)
+	builder := f.member("builder-a", 0)
+	f.leadOf(lead, 0)
+	f.state(builder, "working")
+	f.advance(5 * time.Minute)
+	f.exits(lead, api.AgentExited)
+	f.advance(10 * time.Minute)
+	lead2 := f.member("lead-b", 0)
+	f.leadOf(lead2, 0)
+	f.state(lead2, "working")
+	for i := 0; i < 6; i++ {
+		f.advance(20 * time.Minute)
+		f.none("the replacement lead is bound")
+	}
+	if f.episodes() != 0 {
+		t.Fatalf("%d episodes for a replaced lead", f.episodes())
+	}
+}

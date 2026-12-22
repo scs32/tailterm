@@ -4,6 +4,7 @@ Feature `wi_fa5f10477f93c57d` revision 2, owner order #32210, builder assignment
 Follow-up feature `wi_830e10326defc8ee`, owner order #32312, builder assignment #32351: the helper states that send a team notice to the owner, and the hold after a hub start.
 Bug `wi_363c6bde9126fb4e` revision 2, order #42896, amendment #42976, builder assignment #42985: an open owner-gated obligation is a team planned wait.
 Bug `wi_01c344b8a065887f` revision 4, order #51489, builder assignment #51557: a handler gate is judged by the handler's silence, and waits on a release job or on host admission (see [Handler gate](#handler-gate)).
+Bug `wi_8063613a8de55520` revision 2, order #60238, builder assignment #65212: a running entry whose lead exited, or whose every member exited, pages with its own cause (see [Missing lead](#missing-lead)).
 
 On 2026-10-10 the owner helper went quiet and the first owner ping came 4 h 20 min later, because the helper is itself the escalation point for team stalls and nothing watched it. A team that goes quiet as a whole was noticed only through obligation timers, measured in hours. The hub now watches both.
 
@@ -63,7 +64,7 @@ The transcript time and the report time are not used. The first moves on every t
 
 **Running entry.** A team queue entry in state `running` that is not released. Its admission time is `admitted_at`, or its creation time when that is empty.
 
-**Team.** The live runs bound to the entry's item at or after its admission, with no project role and a status that is not closed, exited or retired. A run bound before this admission belongs to an earlier team: its posts and working reports neither count as progress nor end an episode. A team with no member is left to the queue's `nothing-running` stall ([project-queue.md](project-queue.md)).
+**Team.** The live runs bound to the entry's item at or after its admission, with no project role and a status that is not closed, exited or retired. A run bound before this admission belongs to an earlier team: its posts and working reports neither count as progress nor end an episode. A team with no member, none of whose runs since the admission exited or closed, is left to the queue's `nothing-running` stall ([project-queue.md](project-queue.md)); one whose runs exited is a [missing lead](#missing-lead).
 
 **Team quiet since.** The latest of: the admission, the newest exact-run post by a member, each member's last working time, the newest member binding, and the end of the team's last never-quiet case. A team held by a handler gate is timed from the gate instead (see [Handler gate](#handler-gate)).
 
@@ -71,7 +72,7 @@ The transcript time and the report time are not used. The first moves on every t
 
 ## Never quiet
 
-No episode opens, an open episode ends with no notice, and a deferred 07:00 ping is not sent, in any of these cases.
+No episode opens, an open episode ends with no notice, and a deferred 07:00 ping is not sent, in any of these cases. None of them but an owner pause applies to a [missing lead](#missing-lead).
 
 For a team:
 
@@ -128,7 +129,7 @@ A **handler gate** is an open queue wait that only the database handler's explic
 - 30 minutes after that, one team notice opens an episode with activity `handler-gate`, sent by the usual routing (the helper, or the owner). It names the gate: the predecessor's kind and key, its item, the condition, the met time and the wait notice number, or for a host wait its set time, its last move up the host queue when it moved, and the end of its bound. Its refs carry `gate`, `gateOn` and `gateNotice`. Its next step asks the database handler to run the gate's checks, then send the waiting lead its resume and clear the wait, or clear it.
 - **A host wait still queued.** When host work is still ahead of a host wait past its bound (a holder that has run for 60 minutes or more since the wait last moved, lock waiters, or earlier host waits), the notice says so instead: the position, the holder ahead (item, agent and start), the number of lock waiters, the earlier host waits (the first three, then a count), `Paused for: REASON` with the wait's saved reason, and that the bound starts again each time the queue moves. A release run counts as ahead: while the deployer's integrated matrix run holds the host, the notice names it as `the release run for item ITEM (agent NAME), holding since TIME` (wi_1aef3492e5f2161a). It carries neither the unknown cause nor the record-first sentence and says no incident record is asked for: the wait is planned, with a saved reason. Its refs add `hostQueued=true` and `hostPosition`, and its episode's activity is `host-queued`. When the holder's relay reports that its run left the lock, the wait moves up, its bound restarts and the episode ends as a planned wait (`shared-path-wait`); the ordinary handler-gate notice needs the full bound and 30 minutes more. When nothing is ahead without a move, because the holder closed, exited or was retired with no report that ends its run, the bound does not restart: the `host-queued` episode ends with close reason `host-queue-ended` and the same sweep sends the ordinary handler-gate notice, with its four parts.
 - A member's post never ends a gate episode. It ends with close reason `gate-cleared` when the handler's `tt team queue wait clear` removes the gate, and, as any episode, when the entry stops running, the project pauses, or a planned wait or a hold opens. An ordinary episode that is open when a gate opens ends with close reason `handler-gate`. After the clear, a new episode needs a full 30 minutes from it.
-- An owner pause, a held entry and a team with no member still keep the watch silent, and the hold after a hub start still applies.
+- An owner pause, a held entry and a team with no member still keep the watch silent, and the hold after a hub start still applies. A [missing lead](#missing-lead) is judged before any gate.
 
 The wait sweep reports the same gate from its own side, once, to the owner helper and the primary handler: a gated met wait 15 minutes after its met time (`TAILTERM_QUEUE_WAIT_IDLE_MINUTES`), a host wait 60 minutes after it was set or last moved up the host queue, and only once nothing is ahead of it. A release run holding the host is ahead of it too. The deployer has no relay binding, so it reports its own place in the host's matrix lock on each runner poll (`tt deployment progress`, about every 30 seconds), and its departure moves the wait within one poll. The report goes out whatever the team does, and the wait stays open and listed. So a silent handler gets that report first and the team notice 15 or 30 minutes later; the two reach different roles on purpose.
 
@@ -140,6 +141,25 @@ Two waits exist for teams held behind something other than a queue entry. Both n
 | host admission | `tt team queue wait set --entry tqe_WAITING --on host --reason TEXT` | it was set, or last moved up the host queue, less than 60 minutes ago | it is never met: it is a handler gate until the handler clears it |
 
 A host wait's condition and resume are both `handler`, whether given or omitted. The hub reads no lock file, but each relay saves its runs' places in the host's matrix lock, so the hub knows what is ahead of a host wait: earlier host waits of the project and the live lock runs on the waiting team's hosts ([project-queue.md, Host admission waits](project-queue.md#host-admission-waits)). The 60 minute bound covers one step of that queue and stands in for the handler's check once nothing is ahead.
+
+## Missing lead
+
+A running entry whose lead is gone is never a planned wait: no wait, hold or member's work explains a missing lead. Before this rule the watch read only live runs, so an exited lead simply dropped out of the team. With a live builder the entry was judged by its waits (on 11-03 `wi_89d4`'s host wait was paged as "a planned wait with a saved reason", naming only the builder), and with no live run at all it was skipped as a team with no member and left to the queue's `nothing-running` stall. That stall is shown on a launching entry, or on queued entries waiting behind the running one ([project-queue.md](project-queue.md)); it never sends a team notice about the running entry itself. That is why the stall watch posted nothing for `tqe_759eb956894a7036` (`wi_faa1`) for three days.
+
+The watch reads two causes:
+
+| Cause (episode activity) | When |
+| --- | --- |
+| `lead-exited` | `item_team_leads` names a running lead for the entry's item, and that run has exited or closed: the agent row's status is `exited` or `closed`, or the row now carries another run |
+| `members-exited` | no running lead row exists, no member is live, and at least one run bound to the item at or after the admission, with no project role, exited or closed |
+
+- **Clock.** The missing lead counts from the latest of the admission, the project's last resume and the exit: the agent row's last event time, which the exit writes. After the normal 30 minutes one team notice opens an episode with the cause as its activity, sent by the usual routing (the helper, or the owner).
+- **Nothing else keeps it quiet.** It pages while a shared-path wait, a host wait or a handler gate is open, while the entry is held, and while a live builder works or posts. Only an owner pause keeps it quiet, and the hold after a hub start still applies to the helper and any live member.
+- **It comes first.** An open quiet, gate or host-queued episode of the entry closes with the cause as its close reason when the lead goes, and the missing-lead episode needs its own 30 minutes.
+- **It ends** only when a lead run is live again (close reason `lead-live`: a replacement bound in `item_team_leads`), when a member is live again with no lead row (`member-live`), when the cause changes (the new cause), when the entry stops running, or on an owner pause. Posts and working reports of a live builder do not end it. After it ends the ordinary rules apply again, so an open handler gate may page in the same sweep.
+- **A lead replaced in time** never pages: once `item_team_leads` names a live run, the entry is judged as before.
+
+The notice names the lead (name, agent, run), its roster status and last event time, or says the hub did not record when its run ended; how long the entry has had no live lead and since when; the live members, or that none is live; for `members-exited`, every exited run with its status; and every open wait of the entry with its kind, key, state, condition, set time and saved reason. It says a wait does not explain a missing lead, keeps the four parts (the unknown cause and the record first, as the recovery prime directive asks), and never calls the case a planned wait. Its next step is to read the lead's last messages and its session's last output, then decide with the database handler whether to bind a replacement lead or fail the entry. Its refs add `cause` and, for `lead-exited`, `lead` and `leadRun`; the episode's `run_id` is the lead's run.
 
 ## After a hub start
 
@@ -164,7 +184,7 @@ A helper episode ends when:
 - a never-quiet case holds;
 - the helper's run was replaced, or the helper was closed, exited or retired.
 
-A team episode ends when a member posts after it opened, a member's last working time is after it opened, a never-quiet case holds, or no member is left.
+A team episode ends when a member posts after it opened, a member's last working time is after it opened, a never-quiet case holds, or no member is left. A missing-lead episode ends only as [Missing lead](#missing-lead) says, and any other episode of the entry ends when its lead goes.
 
 An ending post is found from the episode's own message cursor, not from a time window. A post made while the hub was down for hours therefore still ends the episode.
 
@@ -191,7 +211,7 @@ Every notice has four parts, in this order:
 3. "Before resuming, record why it stopped (the recovery prime directive: cause, incident, prevention)."
 4. One suggestion, introduced by "Once that is recorded, the usual next step for this state is:".
 
-One team notice is the exception: a host wait still queued behind host work names its place, the holder and its saved reason in place of parts 2 to 4, and asks for no record ([Handler gate](#handler-gate)).
+One team notice is the exception: a host wait still queued behind host work names its place, the holder and its saved reason in place of parts 2 to 4, and asks for no record ([Handler gate](#handler-gate)). A missing-lead notice never takes that exception, whatever its waits.
 
 No notice names a cause that the state does not prove. As whole words, restart, resume, prompt and Escape appear only in part 4, after that condition.
 

@@ -84,6 +84,16 @@ const (
 	// ending report), so the ordinary gate notice follows.
 	stallActivityHostQueued = "host-queued"
 	stallCloseHostUnqueued  = "host-queue-ended"
+	// stallActivityLeadExited marks a team episode about a running entry
+	// whose bound lead run exited or closed with no replacement bound, and
+	// stallActivityMembersExited one whose every member exited with no lead
+	// bound (wi_8063613a8de55520). No wait explains a missing lead, so only
+	// an owner pause keeps either quiet, and only a live lead or member, or
+	// the entry no longer running, ends it.
+	stallActivityLeadExited    = "lead-exited"
+	stallActivityMembersExited = "members-exited"
+	stallCloseLeadLive         = "lead-live"
+	stallCloseMemberLive       = "member-live"
 
 	stallHelperSubject    = "The owner helper has gone quiet while it owes the owner"
 	stallTeamSubject      = "A running team has gone quiet"
@@ -418,6 +428,158 @@ type stallTeam struct {
 	host    *hostPlace
 	lifts   stallLifts // project resume; hold released or shared-path wait closed
 	members []stallAgent
+	// lead is the item's lead run as item_team_leads names it while the
+	// entry runs, live or not; nil when no running lead row exists.
+	lead *stallLead
+	// gone are the runs bound to the item at or after the admission, with no
+	// project role, that exited or closed. waits are the entry's open waits.
+	gone  []stallGoneRun
+	waits []stallOpenWait
+}
+
+// stallLead is the lead run item_team_leads names. status and at are the
+// agent row's status and last event time, read only when the row still
+// carries that run; an agent row on another run, or none, means the lead
+// run has ended at an unknown time.
+type stallLead struct {
+	agent, run, name, status string
+	sameRun                  bool
+	at                       time.Time
+}
+
+// exited reports a lead run that has exited or closed.
+func (l *stallLead) exited() bool {
+	return l != nil && (!l.sameRun || l.status == api.AgentExited || l.status == api.AgentClosed)
+}
+
+// text names the lead and how it ended, as far as the hub knows.
+func (l *stallLead) text() string {
+	name := l.name
+	if name == "" {
+		name = l.agent
+	}
+	if !l.sameRun {
+		return fmt.Sprintf("%s (agent %s, run %s), whose run has ended at a time the hub did not record", name, l.agent, l.run)
+	}
+	at := "at a time the hub did not record"
+	if !l.at.IsZero() {
+		at = "at " + l.at.UTC().Format(time.RFC3339)
+	}
+	return fmt.Sprintf("%s (agent %s, run %s), whose status is %s since its last event %s", name, l.agent, l.run, l.status, at)
+}
+
+type stallGoneRun struct {
+	name, status string
+	bound, at    time.Time
+}
+
+type stallOpenWait struct {
+	kind, on, state, until, reason string
+	setAt                          time.Time
+}
+
+// stallLeadSQL is query 3's lead of each running entry, as a JSON object.
+const stallLeadSQL = `COALESCE((SELECT json_object('agent',l.agent_id,'run',l.run_id,'name',COALESCE(la.name,''),'status',COALESCE(la.status,''),'agentRun',COALESCE(la.run_id,''),'at',COALESCE(la.last_event_at,''))
+  FROM item_team_leads l LEFT JOIN agents la ON la.id=l.agent_id WHERE l.task_id=e.task_id AND l.item_id=e.item_id AND l.state='running'),'')`
+
+// stallGoneSQL is query 3's exited or closed runs bound to each running
+// entry's item with no project role; the admission is judged in Go.
+const stallGoneSQL = `COALESCE((SELECT json_group_array(json_object('name',xa.name,'status',xa.status,'bound',xb.created_at,'at',COALESCE(xa.last_event_at,'')))
+  FROM agent_work_item_bindings xb JOIN agents xa ON xa.id=xb.agent_id AND xa.run_id=xb.run_id
+  WHERE xb.item_task_id=e.task_id AND xb.item_id=e.item_id AND xa.role='' AND xa.status IN ('closed','exited')),'')`
+
+// stallWaitsSQL is query 3's open waits of each running entry.
+const stallWaitsSQL = `COALESCE((SELECT json_group_array(json_object('kind',w.on_kind,'on',w.on_entry_id,'state',w.state,'until',w.until,'reason',w.reason,'set',w.set_at))
+  FROM team_queue_waits w WHERE w.task_id=e.task_id AND w.entry_id=e.id AND w.state IN ('waiting','met','orphaned')),'')`
+
+// stallLeadOf reads stallLeadSQL's object.
+func stallLeadOf(raw string) *stallLead {
+	var l struct{ Agent, Run, Name, Status, AgentRun, At string }
+	if raw == "" || json.Unmarshal([]byte(raw), &l) != nil || l.Agent == "" {
+		return nil
+	}
+	out := &stallLead{agent: l.Agent, run: l.Run, name: l.Name, sameRun: l.AgentRun == l.Run}
+	if out.sameRun {
+		out.status, out.at = l.Status, parseTS(l.At)
+	}
+	return out
+}
+
+// stallGoneOf reads stallGoneSQL's array, keeping the runs bound at or after
+// the admission: an earlier team's runs are not this team's members.
+func stallGoneOf(raw string, admission time.Time) []stallGoneRun {
+	var runs []struct{ Name, Status, Bound, At string }
+	if raw == "" || json.Unmarshal([]byte(raw), &runs) != nil {
+		return nil
+	}
+	var out []stallGoneRun
+	for _, r := range runs {
+		g := stallGoneRun{name: r.Name, status: r.Status, bound: parseTS(r.Bound), at: parseTS(r.At)}
+		if g.bound.IsZero() || g.bound.Before(admission) {
+			continue
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+// stallWaitsOf reads stallWaitsSQL's array, oldest first.
+func stallWaitsOf(raw string) []stallOpenWait {
+	var waits []struct{ Kind, On, State, Until, Reason, Set string }
+	if raw == "" || json.Unmarshal([]byte(raw), &waits) != nil {
+		return nil
+	}
+	var out []stallOpenWait
+	for _, w := range waits {
+		out = append(out, stallOpenWait{kind: w.Kind, on: w.On, state: w.State, until: w.Until, reason: w.Reason, setAt: parseTS(w.Set)})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].setAt.Equal(out[j].setAt) {
+			return out[i].setAt.Before(out[j].setAt)
+		}
+		return out[i].on < out[j].on
+	})
+	return out
+}
+
+// leaderless names the team's missing-lead cause and the time it started,
+// or is empty: the bound lead run exited or closed and no replacement is
+// bound (lead-exited), or no lead is bound and every member bound since the
+// admission exited or closed (members-exited). The clock starts at the
+// latest of the admission, the project's last resume and the exit, when the
+// hub recorded it. No wait, hold or member's work moves it.
+func (t *stallTeam) leaderless() (string, time.Time) {
+	switch {
+	case t.lead.exited():
+		return stallActivityLeadExited, latest(t.admission, t.lifts.resumed, t.lead.at)
+	case t.lead == nil && len(t.members) == 0 && len(t.gone) > 0:
+		since := latest(t.admission, t.lifts.resumed)
+		for _, g := range t.gone {
+			since = latest(since, g.at)
+		}
+		return stallActivityMembersExited, since
+	}
+	return "", time.Time{}
+}
+
+// waitsText names the entry's open waits for a leaderless notice.
+func (t *stallTeam) waitsText() string {
+	if len(t.waits) == 0 {
+		return "none"
+	}
+	var out []string
+	for _, w := range t.waits {
+		on := w.on
+		if w.kind == api.TeamQueueWaitOnHost {
+			on = "host admission"
+		}
+		text := fmt.Sprintf("%s wait on %s (%s, until %s, set at %s)", w.kind, on, w.state, w.until, w.setAt.UTC().Format(time.RFC3339))
+		if w.reason != "" {
+			text += ", reason: " + w.reason
+		}
+		out = append(out, text)
+	}
+	return providerNameList(out, 600)
 }
 
 // stallGate is a wait only the database handler's resume ends: a gated met
@@ -653,7 +815,9 @@ func loadStallViews(ctx context.Context, q queryRower, task string) (map[string]
 	// 3. Running entries of open, active projects with the live runs bound to
 	// their items. Membership by admission is judged below. An open wait is
 	// planned unless only the handler's resume ends it: a gated met wait (the
-	// newest is read) or a host wait, whose set time is read.
+	// newest is read) or a host wait, whose set time is read. Each row also
+	// carries the entry's lead, its exited or closed runs and its open waits,
+	// so a team whose lead is gone costs no further read.
 	rows, err = q.QueryContext(ctx, `SELECT e.task_id,e.id,e.item_id,e.created_at,e.admitted_at,
  EXISTS(SELECT 1 FROM team_queue_waits w WHERE w.task_id=e.task_id AND w.entry_id=e.id AND w.state IN ('waiting','met','orphaned') AND w.on_kind<>'host' AND NOT (w.state='met' AND w.resume='handler')),
  COALESCE((SELECT json_object('kind',w.on_kind,'on',w.on_entry_id,'item',w.on_item_id,'until',w.until,'at',w.met_at,'notice',w.notice_seq) FROM team_queue_waits w
@@ -665,7 +829,8 @@ func loadStallViews(ctx context.Context, q queryRower, task string) (map[string]
  COALESCE(x.state,''),COALESCE(x.payload,''),COALESCE(p.last_working_at,''),CASE WHEN a.id IS NULL THEN 0 ELSE `+stallDecisionsSQL+` END,
  CASE WHEN a.id IS NULL THEN 0 ELSE `+stallObligationsSQL+` END,COALESCE(p.wait_ended_at,''),CASE WHEN a.id IS NULL THEN '' ELSE `+stallAnsweredSQL+` END,`+stallResumedSQL+`,
  (SELECT COALESCE(MAX(h.resolved_at),'') FROM team_queue_budget_holds h WHERE h.task_id=e.task_id AND h.entry_id=e.id AND h.state<>'held'),
- (SELECT COALESCE(MAX(w.closed_at),'') FROM team_queue_waits w WHERE w.task_id=e.task_id AND w.entry_id=e.id AND w.state NOT IN ('waiting','met','orphaned'))
+ (SELECT COALESCE(MAX(w.closed_at),'') FROM team_queue_waits w WHERE w.task_id=e.task_id AND w.entry_id=e.id AND w.state NOT IN ('waiting','met','orphaned')),
+ `+stallLeadSQL+`,`+stallGoneSQL+`,`+stallWaitsSQL+`
  FROM team_queue_entries e JOIN tasks t ON t.id=e.task_id
  LEFT JOIN agent_work_item_bindings b ON b.item_task_id=e.task_id AND b.item_id=e.item_id
  LEFT JOIN agents a ON a.id=b.agent_id AND a.run_id=b.run_id AND a.role='' AND a.status NOT IN ('closed','exited','retired')
@@ -678,10 +843,10 @@ func loadStallViews(ctx context.Context, q queryRower, task string) (map[string]
 	}
 	for rows.Next() {
 		var a stallAgent
-		var id, entry, item, created, admitted, gate, hostSet, hostReason, seen, bound, payload, worked, waited, answered, resumed, released, cleared string
+		var id, entry, item, created, admitted, gate, hostSet, hostReason, seen, bound, payload, worked, waited, answered, resumed, released, cleared, lead, gone, waits string
 		var waiting, held bool
 		if err := rows.Scan(&id, &entry, &item, &created, &admitted, &waiting, &gate, &hostSet, &hostReason, &held, &a.id, &a.name, &a.runID, &a.status, &seen, &bound, &a.contextSeq, &a.state, &payload, &worked, &a.decisions,
-			&a.obligations, &waited, &answered, &resumed, &released, &cleared); err != nil {
+			&a.obligations, &waited, &answered, &resumed, &released, &cleared, &lead, &gone, &waits); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -696,6 +861,7 @@ func loadStallViews(ctx context.Context, q queryRower, task string) (map[string]
 			if team.admission.IsZero() {
 				team.admission = parseTS(created)
 			}
+			team.lead, team.gone, team.waits = stallLeadOf(lead), stallGoneOf(gone, team.admission), stallWaitsOf(waits)
 			v.teams = append(v.teams, team)
 		}
 		// A run bound before this admission belongs to an earlier team.
@@ -1126,10 +1292,6 @@ func (v *stallView) decide(ctx context.Context, q queryRower, now time.Time) (st
 			}
 			continue
 		}
-		// A team with no member is left to the queue's nothing-running stall.
-		if len(t.members) == 0 || t.neverQuiet(now) != "" {
-			continue
-		}
 		route := func(o stallOpen, since time.Time) stallOpen {
 			switch {
 			case helperState == "":
@@ -1142,6 +1304,24 @@ func (v *stallView) decide(ctx context.Context, q queryRower, now time.Time) (st
 				o.notice = t.notice(o.id, since, now, helperState, false, true, 0)
 			}
 			return o
+		}
+		// A missing lead is judged before every never-quiet case: no wait,
+		// hold or member's work explains it (wi_8063613a8de55520).
+		if cause, since := t.leaderless(); cause != "" {
+			if now.Sub(since) < stallWatchTeamQuiet {
+				continue
+			}
+			o := stallOpen{id: api.NewID("swe"), kind: stallKindTeam, subject: t.entry, item: t.item, activity: cause, quietSince: since, recipient: stallRecipientHelper}
+			if t.lead != nil {
+				o.runID = t.lead.run
+			}
+			plan.opens = append(plan.opens, route(o, since))
+			continue
+		}
+		// A team with no member, of which none exited, is left to the
+		// queue's nothing-running stall.
+		if len(t.members) == 0 || t.neverQuiet(now) != "" {
+			continue
 		}
 		if gate := t.handlerGate(now); gate != nil {
 			// Judged by the handler's silence: the gate's opening starts the
@@ -1231,6 +1411,24 @@ func (v *stallView) ended(e stallEpisode, team *stallTeam, now time.Time, reads 
 	}
 	if team == nil {
 		return "entry-not-running", nil
+	}
+	// A missing-lead episode ends only when a lead or member is live again,
+	// or its cause changed; any other episode gives way to a missing lead,
+	// which opens its own episode in the same sweep.
+	cause, _ := team.leaderless()
+	if e.activity == stallActivityLeadExited || e.activity == stallActivityMembersExited {
+		switch {
+		case cause == e.activity:
+			return "", nil
+		case cause != "":
+			return cause, nil
+		case team.lead != nil:
+			return stallCloseLeadLive, nil
+		}
+		return stallCloseMemberLive, nil
+	}
+	if cause != "" {
+		return cause, nil
 	}
 	if reason := team.neverQuiet(now); reason != "" {
 		return reason, nil
@@ -1352,8 +1550,31 @@ func (t *stallTeam) notice(episode string, since, now time.Time, helperState str
 	sort.Strings(members)
 	text := fmt.Sprintf("The team of queue entry %s (item %s) has been quiet for %s: no post, no working report and no matrix wait from its %d member(s) since %s. Members: %s.",
 		t.entry, t.item, stallDuration(now.Sub(since)), len(t.members), since.UTC().Format(time.RFC3339), providerNameList(members, 600))
-	gate := t.handlerGate(now)
+	cause, _ := t.leaderless()
+	var gate *stallGate
+	if cause == "" {
+		gate = t.handlerGate(now)
+	}
 	switch {
+	case cause != "":
+		// A missing lead: its own cause, whatever the waits say.
+		live := "No member of the team is live."
+		if len(members) > 0 {
+			live = fmt.Sprintf("Live members: %s.", providerNameList(members, 600))
+		}
+		if cause == stallActivityLeadExited {
+			text = fmt.Sprintf("The lead of queue entry %s (item %s) is gone and no replacement lead is bound: %s. The entry has had no live lead for %s, since %s. %s",
+				t.entry, t.item, t.lead.text(), stallDuration(now.Sub(since)), since.UTC().Format(time.RFC3339), live)
+		} else {
+			var gone []string
+			for _, g := range t.gone {
+				gone = append(gone, fmt.Sprintf("%s (%s)", g.name, g.status))
+			}
+			sort.Strings(gone)
+			text = fmt.Sprintf("Every member of the team of queue entry %s (item %s) has exited or closed and no lead is bound: %s. The entry has had no live member for %s, since %s.",
+				t.entry, t.item, providerNameList(gone, 600), stallDuration(now.Sub(since)), since.UTC().Format(time.RFC3339))
+		}
+		text += fmt.Sprintf(" Open waits: %s. A wait does not explain a missing lead, so this is sent whatever the waits say.", t.waitsText())
 	case gate != nil && gate.queued():
 		// A host wait queued behind other host work: its reason is saved and
 		// the queue ahead is known, so the notice names them and asks for no
@@ -1372,6 +1593,9 @@ func (t *stallTeam) notice(episode string, since, now time.Time, helperState str
 		text += fmt.Sprintf(" The owner helper is %s, so this goes to the owner.", helperState)
 	}
 	switch {
+	case cause != "":
+		text += fmt.Sprintf(" %s %s %sread the lead's last messages and its session's last output, then decide with the database handler whether to bind a replacement lead or to fail the entry (tt team queue fail --task %s --entry %s --reason TEXT).",
+			stallUnknownCause, stallRecordFirst, stallNextStep, t.task, t.entry)
 	case gate != nil && gate.queued():
 		text += " This is a planned wait with a saved reason and host work ahead of it, so no incident record is asked for. " +
 			"If the run ahead should have ended by now, look at it on its host; the database handler admits this team once nothing is ahead."
@@ -1383,6 +1607,12 @@ func (t *stallTeam) notice(episode string, since, now time.Time, helperState str
 	}
 	n := stallNotice{action: stallActionTeam, subject: stallTeamSubject, toHelper: !owner, refs: stallNoticeRefs(stallKindTeam, episode, owner, night)}
 	n.refs["entry"], n.refs["item"] = t.entry, t.item
+	if cause != "" {
+		n.refs["cause"] = cause
+		if t.lead != nil {
+			n.refs["lead"], n.refs["leadRun"] = t.lead.agent, t.lead.run
+		}
+	}
 	if gate != nil {
 		n.refs["gate"], n.refs["gateOn"] = gate.kind, gate.on
 		if gate.notice > 0 {
