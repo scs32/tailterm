@@ -30,6 +30,17 @@ identity again inside tmux before killing. Renaming an owned session does not
 prevent cleanup. Reused names or unrelated sessions are never killed by name.
 Failed receipts remain on disk and retry even if the session has already gone.
 
+Cleanup reads only what it uses, never the whole project. It reads each agent
+by itself (`GET /v1/tasks/{id}/agents/{aid}`): the agent of each owned session
+and each agent selected with `--agents`. It reads the task's status, from the
+task list (`GET /v1/tasks`), only for an owned session of an older run, which
+is removed only once the task is closed. A selected agent the hub does not know
+reports "Agent is not registered"; a session whose agent the hub does not know
+is left alone. Each read has its own 3 s deadline, and the caller's deadline
+bounds the whole pass (20 s for `tt cleanup`, 15 s for the relay). A read that
+gets no answer keeps the session and reports "Hub unavailable; local session
+retained", which a later pass retries.
+
 Older sessions are adopted by the relay. For old agent records whose sessions
 have already disappeared, Retry cleanup confirms absence on the corresponding
 saved host. An unavailable or unverifiable host remains pending rather than

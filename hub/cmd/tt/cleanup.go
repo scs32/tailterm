@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/scs32/tailterm/hub/internal/api"
 	"github.com/scs32/tailterm/hub/internal/spawn"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -163,17 +164,6 @@ func cleanupSessions(ctx context.Context, e env, task string, selected []string)
 	if err != nil {
 		return result, err
 	}
-	details := map[string]api.TaskDetail{}
-	get := func(id string) (api.TaskDetail, error) {
-		if d, ok := details[id]; ok {
-			return d, nil
-		}
-		d, err := c.GetTask(ctx, id)
-		if err == nil {
-			details[id] = d
-		}
-		return d, err
-	}
 	paths, err := filepath.Glob(filepath.Join(relayDir(), "*.session.json"))
 	if err != nil {
 		return result, err
@@ -183,6 +173,50 @@ func cleanupSessions(ctx context.Context, e env, task string, selected []string)
 	// read got no response; the selected pass below does not report their
 	// sessions again.
 	retained := map[string]bool{}
+	// Cleanup reads only what it uses (wi_e78c7fd30288f610): each agent by
+	// itself, GET /v1/tasks/{id}/agents/{aid}, and the task's status, from
+	// GET /v1/tasks, only for an owned session of an older run. The project
+	// detail carries every agent and grew past the 3 s client deadline. Each
+	// read keeps that deadline; the caller's context bounds the whole pass.
+	agents := map[string]api.Agent{}
+	agent := func(task, id string) (api.Agent, error) {
+		if a, ok := agents[task+"/"+id]; ok {
+			return a, nil
+		}
+		a, err := c.GetAgent(ctx, task, id)
+		if err == nil {
+			agents[task+"/"+id] = a
+		}
+		return a, err
+	}
+	var statuses map[string]string
+	taskStatus := func(id string) (string, error) {
+		if statuses == nil {
+			tasks, err := c.ListTasks(ctx)
+			if err != nil {
+				return "", err
+			}
+			statuses = map[string]string{}
+			for _, t := range tasks {
+				statuses[t.ID] = t.Status
+			}
+		}
+		return statuses[id], nil
+	}
+	notRegistered := func(err error) bool {
+		var response *api.HTTPError
+		return errors.As(err, &response) && response.Status == http.StatusNotFound
+	}
+	hubUnavailable := func(id string, err error) {
+		result.Errors = append(result.Errors, "Hub unavailable; local session retained")
+		if hubTransportFault(err) {
+			if result.faults == nil {
+				result.faults = map[int]error{}
+			}
+			result.faults[len(result.Errors)-1] = err
+			retained[id] = true
+		}
+	}
 	for _, path := range paths {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -192,32 +226,29 @@ func cleanupSessions(ctx context.Context, e env, task string, selected []string)
 		if json.Unmarshal(data, &s) != nil || !s.valid() || s.Hub != e.hub || (task != "" && s.Task != task) || (len(selectedSet) > 0 && !selectedSet[s.Agent]) {
 			continue
 		}
-		d, err := get(s.Task)
-		if err != nil {
-			result.Errors = append(result.Errors, "Hub unavailable; local session retained")
-			if hubTransportFault(err) {
-				if result.faults == nil {
-					result.faults = map[int]error{}
-				}
-				result.faults[len(result.Errors)-1] = err
-				retained[s.Agent] = true
-			}
+		a, err := agent(s.Task, s.Agent)
+		if notRegistered(err) {
+			// A missing agent is not this host's to clean up.
 			continue
 		}
-		var a *api.Agent
-		for i := range d.Agents {
-			if d.Agents[i].ID == s.Agent {
-				a = &d.Agents[i]
-				break
-			}
+		if err != nil {
+			hubUnavailable(s.Agent, err)
+			continue
 		}
-		if a == nil || a.Status != api.AgentClosed || a.Role == api.AgentRoleOwnerHelper {
+		if a.Status != api.AgentClosed || a.Role == api.AgentRoleOwnerHelper {
 			continue
 		}
 		// Individual closeout of an open project applies only to the exact
 		// current run. Task closure may additionally remove older owned runs.
-		if d.Task.Status != api.TaskClosed && a.RunID != s.Run {
-			continue
+		if a.RunID != s.Run {
+			status, err := taskStatus(s.Task)
+			if err != nil {
+				hubUnavailable(s.Agent, err)
+				continue
+			}
+			if status != api.TaskClosed {
+				continue
+			}
 		}
 		if a.RunID == s.Run {
 			seen[s.Agent] = true
@@ -251,46 +282,40 @@ func cleanupSessions(ctx context.Context, e env, task string, selected []string)
 		if err != nil {
 			return result, err
 		}
-		d, err := get(task)
-		if err != nil {
-			return result, err
-		}
 		for _, id := range selected {
 			if seen[id] || retained[id] {
 				continue
 			}
-			found := false
-			for _, a := range d.Agents {
-				if a.ID != id {
-					continue
-				}
-				found = true
-				if a.CleanupDone {
-					continue
-				}
-				if a.Status != api.AgentClosed {
-					result.Errors = append(result.Errors, "Agent is not closed")
-					continue
-				}
-				occupied := false
-				for _, s := range sessions {
-					if s.Name == a.Session || s.Agent == id {
-						occupied = true
-						break
-					}
-				}
-				if occupied {
-					result.Errors = append(result.Errors, "Unverified session left open")
-					continue
-				}
-				if _, err := c.ReportCleanup(ctx, task, id, api.CleanupRequest{RunID: a.RunID}); err != nil {
-					result.Errors = append(result.Errors, "Cleanup receipt pending; will retry")
-				} else {
-					result.Confirmed++
+			a, err := agent(task, id)
+			if notRegistered(err) {
+				result.Errors = append(result.Errors, "Agent is not registered")
+				continue
+			}
+			if err != nil {
+				return result, err
+			}
+			if a.CleanupDone {
+				continue
+			}
+			if a.Status != api.AgentClosed {
+				result.Errors = append(result.Errors, "Agent is not closed")
+				continue
+			}
+			occupied := false
+			for _, s := range sessions {
+				if s.Name == a.Session || s.Agent == id {
+					occupied = true
+					break
 				}
 			}
-			if !found {
-				result.Errors = append(result.Errors, "Agent is not registered")
+			if occupied {
+				result.Errors = append(result.Errors, "Unverified session left open")
+				continue
+			}
+			if _, err := c.ReportCleanup(ctx, task, id, api.CleanupRequest{RunID: a.RunID}); err != nil {
+				result.Errors = append(result.Errors, "Cleanup receipt pending; will retry")
+			} else {
+				result.Confirmed++
 			}
 		}
 	}
