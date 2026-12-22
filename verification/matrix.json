@@ -257,7 +257,7 @@
         "vite.config.js",
         "scripts/",
         "verification/",
-        "shared/tmux-command.js"
+        "shared/"
       ],
       "groups": ["unit", "browser"]
     },
