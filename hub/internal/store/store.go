@@ -39,10 +39,17 @@ type Store struct {
 	queueStallGrace    time.Duration
 }
 
+// The page cache (128 MiB, of the hub container's 512) and the memory map keep
+// repeated reads of a multi-gigabyte database out of the kernel: with SQLite's
+// 2 MiB default the hub spent most of a CPU re-reading cached pages while every
+// request waited for the one connection. Mapped pages are reclaimable file
+// memory; SQLite lowers the map size to its compiled limit.
 const schema = `
 PRAGMA journal_mode=WAL;
 PRAGMA busy_timeout=5000;
 PRAGMA foreign_keys=ON;
+PRAGMA cache_size=-131072;
+PRAGMA mmap_size=8589934592;
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL, created_at TEXT NOT NULL, created_node TEXT NOT NULL,

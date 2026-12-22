@@ -1267,3 +1267,52 @@ func TestOwnerHelperWakeBusyOtherRun(t *testing.T) {
 	}
 	f.lateRead(w, pst(2, 7, 22, 0), 8, true)
 }
+
+// A logged-out helper: its late and unread slots are recorded with no report,
+// because the provider block notice covers the episode. Late reports return
+// once the login is back.
+func TestOwnerHelperWakeLoggedOut(t *testing.T) {
+	f := wakeStore(t, true)
+	w := f.create("wake", "hourly-update", "14 7-20 * * *")
+	report := func(key, state string, at time.Time) {
+		t.Helper()
+		f.now = at
+		a := api.AgentActivity{State: state, ObservedAt: at}
+		if state == "provider_blocked" {
+			a.Provider = providerBlock("claude", api.ProviderBlockAuth, at)
+		}
+		if _, err := f.s.ReportActivity(context.Background(), f.task.ID, f.helper.ID, api.ActivityReport{RequestID: key, RunID: f.helper.RunID, Activity: a}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report("logged-out", "provider_blocked", pst(2, 7, 0, 0))
+	notices := 0
+	for _, at := range []time.Time{pst(2, 7, 2, 0), pst(2, 7, 5, 0), pst(2, 7, 10, 0)} {
+		f.now = at
+		n, err := f.s.ProviderBlockSweep(context.Background(), at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		notices += n
+	}
+	if notices != 1 {
+		t.Fatalf("login notices %d, want 1", notices)
+	}
+	f.sweep(pst(2, 7, 14, 10))
+	f.lateRead(w, pst(2, 7, 24, 0), 10, false)
+	f.sweep(pst(2, 8, 14, 10))
+	if steps := f.sweep(pst(2, 9, 10, 0)); len(steps) != 0 {
+		t.Fatalf("unread slot reported while logged out: %+v", steps)
+	}
+	f.read(pst(2, 9, 11, 0))
+	if steps := f.sweep(pst(2, 9, 11, 30)); len(steps) != 0 {
+		t.Fatalf("late read reported while logged out: %+v", steps)
+	}
+
+	report("logged-in", "idle", pst(2, 9, 12, 0))
+	f.sweep(pst(2, 9, 14, 10))
+	f.read(pst(2, 9, 24, 0))
+	if steps := f.sweep(pst(2, 9, 24, 30)); len(steps) != 1 || steps[0].Action != ownerWakeActionLate || len(f.wakeReports(w.ID)) != 1 {
+		t.Fatalf("late read after recovery: %+v", steps)
+	}
+}

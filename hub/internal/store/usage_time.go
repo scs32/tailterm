@@ -155,17 +155,19 @@ func backfillUsageSpanInstants(db *sql.DB) error {
 		return err
 	}
 	defer conn.Close()
-	// A first fill writes every span's rows: a larger page cache on this one
-	// connection keeps the side tables' pages in memory while it runs, and the
+	// A first fill writes every span's rows: a page cache of at least 64 MiB on
+	// this one connection keeps the side tables' pages in memory while it runs, and the
 	// connection's own size is restored before it returns to the pool.
 	var cacheSize int64
 	if err = conn.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
 		return err
 	}
-	if _, err = conn.ExecContext(ctx, `PRAGMA cache_size=-65536`); err != nil {
-		return err
+	if cacheSize > -65536 {
+		if _, err = conn.ExecContext(ctx, `PRAGMA cache_size=-65536`); err != nil {
+			return err
+		}
+		defer conn.ExecContext(ctx, `PRAGMA cache_size=`+strconv.FormatInt(cacheSize, 10))
 	}
-	defer conn.ExecContext(ctx, `PRAGMA cache_size=`+strconv.FormatInt(cacheSize, 10))
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err

@@ -866,12 +866,35 @@ func ownerWakeHelperBusy(ctx context.Context, tx *sql.Tx, firing api.OwnerHelper
 	return !voided && (skipped || atDue != nil && atDue.State == "working"), nil
 }
 
+// ownerWakeLoggedOut reports whether the recipient run had a provider login
+// block open at some time from the slot's due time to end. The provider block
+// notice already tells the owner once per episode to log in, naming the host,
+// so a late or unread slot in that time is not reported again.
+func ownerWakeLoggedOut(ctx context.Context, tx *sql.Tx, firing api.OwnerHelperWakeFiring, end time.Time) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT opened_at,cleared_at FROM provider_block_episodes WHERE agent_id=? AND run_id=? AND class=?`, firing.RecipientID, firing.RecipientRunID, api.ProviderBlockAuth)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var opened, cleared string
+		if err := rows.Scan(&opened, &cleared); err != nil {
+			return false, err
+		}
+		if !parseTS(opened).After(end) && (cleared == "" || !parseTS(cleared).Before(firing.DueAt)) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
 // ownerWakeSettle records a posted slot's read time, reporting it late when
 // it was read more than OwnerHelperWakeLateAfter after due, or reports it
 // undelivered once it has stayed unread OwnerHelperWakeUnreadAfter. A slot
 // whose recipient run was mid-turn (ownerWakeHelperBusy) is excused up to
 // ownerWakeBusyBound after due: its read and lateness are recorded with no
 // report, and an unread one is reported undelivered only at the bound. A slot
+// that met a logged-out recipient (ownerWakeLoggedOut) gets no report. A slot
 // already reported gets no second report.
 func (s *Store) ownerWakeSettle(ctx context.Context, f ownerWakeUnreadFiring, now time.Time) ([]OwnerHelperWakeStep, error) {
 	s.writeMu.Lock()
@@ -913,7 +936,11 @@ func (s *Store) ownerWakeSettle(ctx context.Context, f ownerWakeUnreadFiring, no
 					return nil, err
 				}
 			}
-			if !busy {
+			loggedOut, err := ownerWakeLoggedOut(ctx, tx, firing, at)
+			if err != nil {
+				return nil, err
+			}
+			if !busy && !loggedOut {
 				report, action = api.OwnerHelperWakeReportLate, ownerWakeActionLate
 				text = fmt.Sprintf("Wake %s (%s), due %s, was posted as message #%d but the owner helper read it %s late.", w.ID, w.Kind, ownerWakeWhen(firing.DueAt), firing.NoticeSeq, stallDuration(at.Sub(firing.DueAt)))
 			}
@@ -924,6 +951,9 @@ func (s *Store) ownerWakeSettle(ctx context.Context, f ownerWakeUnreadFiring, no
 			if err != nil || busy {
 				return nil, err // mid-turn: no write until the read or the bound
 			}
+		}
+		if loggedOut, err := ownerWakeLoggedOut(ctx, tx, firing, now); err != nil || loggedOut {
+			return nil, err // the login notice covers it until the login returns
 		}
 		report, action = api.OwnerHelperWakeReportUndelivered, ownerWakeActionUndelivered
 		text = fmt.Sprintf("Wake %s (%s), due %s, was posted to the owner helper as message #%d and is still unread after %s, past its re-wakes. Check the helper's session; the hub records the read when it happens.",

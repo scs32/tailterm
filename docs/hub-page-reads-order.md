@@ -2,9 +2,9 @@
 
 Owner-directed work outside the harness, 2026-12-22. The owner was shown the
 findings and proposal below and replied "Can you please just clean things up".
-The built-in filing route (`db-handler-r82`, request #65129) could not be woken
-because hub calls time out, so this document is the bounded order until the hub
-records exist. No agent action is required.
+The database handler recorded it from request #65129 as two bugs:
+`wi_5edfde471dd76bb7` (order #65132, page reads) and `wi_0bec20ad14c24a66`
+(order #65134, helper login notices). No agent action is required.
 
 ## Findings (2026-12-22, about 20:30Z)
 
