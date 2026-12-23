@@ -276,11 +276,13 @@ func (c *toolDenyScan) shell(text string, depth int) {
 	// The pgrep calls of this text, by index, for a kill or a read they pipe
 	// into.
 	var pgreps map[int]*toolDenyPgrep
-	loops := p.pgrepLoops()
+	loops := p.sourceLoops()
 	for i, words := range p.cmds {
 		in := p.stdin[i]
 		in.pgrepSub, in.psSub = p.pgreps[i], p.psLists[i]
-		in.loopPgrep = loops != nil && loops[i]
+		if loops != nil {
+			in.loopPgrep, in.loopPs = loops[i]&toolDenyFromPgrep != 0, loops[i]&toolDenyFromPs != 0
+		}
 		if in.from > 0 {
 			in.pgrep = pgreps[in.from-1]
 		}
@@ -316,6 +318,15 @@ func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *too
 			// pgrep -f PATTERN | xargs kill signals all that pgrep lists.
 			c.add(toolDenyHostPkill, "pgrep", in.pgrep.sum.with("|", "kill"))
 		}
+		if name == "kill" && in.psFed {
+			// ps aux | grep node | awk '{print $2}' | xargs kill signals
+			// every PID the filter picks (wi_135bd8782614e590).
+			sum := toolDenySum{omitted: len(args)}
+			sum.add("ps")
+			sum.add("|")
+			sum.add("kill")
+			c.add(toolDenyHostPkill, "ps", sum)
+		}
 		if name == "kill" {
 			c.kill(args, in)
 		} else {
@@ -330,18 +341,26 @@ func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *too
 	case "read":
 		// pgrep node | while read p; do kill $p; done, or the loop's done
 		// fed by < <(pgrep node) or <<< "$(pgrep node)": any pgrep, as for a
-		// pgrep substitution in a kill.
+		// pgrep substitution in a kill. The same for a filtered ps listing,
+		// piped in or on the done, and for a read with no loop, or a loop in
+		// a brace group or subshell that takes such input
+		// (wi_135bd8782614e590).
 		var sum toolDenySum
+		kind := "pgrep"
 		switch {
 		case in.pgrep != nil:
 			sum = in.pgrep.sum.with("|", "read", "kill")
+		case in.psFed:
+			kind, sum = "ps", sum.with("ps", "|", "read", "kill")
 		case in.loopPgrep:
 			sum = sum.with("read", "$(pgrep)", "kill")
+		case in.loopPs:
+			kind, sum = "ps", sum.with("read", "$(ps)", "kill")
 		default:
 			return nil
 		}
 		for _, v := range toolDenyReadNames(args) {
-			c.list(v, "pgrep", sum)
+			c.list(v, kind, sum)
 		}
 	case "tmux":
 		c.tmux(args)
@@ -569,11 +588,14 @@ func toolDenyKillallSignal(args []string, i int) (sig string, at int, ok bool) {
 //     nothing and does not fire;
 //   - one whose operand expands a loop variable in c.lists: the NAME of a
 //     for loop over either substitution, or a variable a read fed by pgrep
-//     sets (wi_24d427e326911404).
+//     sets (wi_24d427e326911404), or by a filtered ps listing, piped in or
+//     on its loop's done, or by either on the done of a loop in a brace
+//     group or subshell given that input (wi_135bd8782614e590).
 //
 // The summary holds fixed words only: kill, its signal when it is a known
 // one, -1, $(pgrep) or $(ps), and a count of the rest; for a loop variable,
-// the loop's summary.
+// the loop's summary. A kill whose standard input is a filtered ps listing
+// (in.psFed), directly or through xargs, fires in command, before this.
 func (c *toolDenyScan) kill(args []string, in toolDenyStdin) {
 	sum := toolDenySum{}
 	sum.add("kill")
@@ -1218,64 +1240,137 @@ type toolDenyParser struct {
 	// psFilters, a grep, awk or sed among those.
 	psPipes, psFilters map[int]bool
 	// By index in cmds, the commands whose standard input is a process
-	// substitution or a here-string that runs pgrep: done < <(pgrep node),
-	// done <<< "$(pgrep node)" (wi_24d427e326911404).
-	stdinPgreps map[int]bool
-	scanned     int  // bytes read looking for the end of an arithmetic
-	failed      bool // substitutions nested too deep to follow
+	// substitution or a here-string that runs pgrep (toolDenyFromPgrep) or
+	// filters a ps listing (toolDenyFromPs): done < <(pgrep node), done <<<
+	// "$(pgrep node)" (wi_24d427e326911404), done < <(ps aux | grep node)
+	// (wi_135bd8782614e590).
+	stdinSources map[int]byte
+	// The brace groups and subshells given such input, which passes to each
+	// done in them with no redirect of its own (wi_135bd8782614e590).
+	groups []toolDenyGroup
+	// By index in cmds, the commands whose standard input is a process
+	// substitution, whatever it runs: done < <(cat job.pid).
+	procStdin map[int]bool
+	scanned   int  // bytes read looking for the end of an arithmetic
+	failed    bool // substitutions nested too deep to follow
 }
+
+// toolDenyGroup is a brace group or subshell, the commands cmds[start:end],
+// whose standard input is from toolDenyFrom bits from.
+type toolDenyGroup struct {
+	start, end int
+	from       byte
+}
+
+// The sources of a command's standard input that toolDenyParser.stdinSources
+// records, as bits.
+const (
+	toolDenyFromPgrep byte = 1 << iota
+	toolDenyFromPs
+)
 
 // toolDenyStdin is what a simple command's standard input is known to be.
 type toolDenyStdin struct {
 	fed  bool   // a pipe, a redirect or a heredoc feeds it
 	doc  string // the body of its heredoc
 	from int    // 1 + the index in cmds of the command that pipes into it, or 0
+	// The pipeline that feeds it filters a ps listing: a ps pipes into a
+	// grep, awk or sed, which pipes into it, directly or through other
+	// commands (wi_135bd8782614e590).
+	psFed bool
 	// Set by the scan, not the parser: a pgrep that pipes into it.
 	pgrep *toolDenyPgrep
 	// Not about standard input: one of its words holds a substitution that
 	// runs pgrep, from the parser's pgreps, or one that filters a ps
 	// listing, from its psLists.
 	pgrepSub, psSub bool
-	// Set by the scan from the parser's pgrepLoops: it is inside a while or
-	// until loop whose done takes its standard input from pgrep.
-	loopPgrep bool
+	// Set by the scan from the parser's sourceLoops: its own standard input,
+	// or that of a while or until loop's done it is inside, is a process
+	// substitution or here-string that runs pgrep (loopPgrep) or filters a
+	// ps listing (loopPs).
+	loopPgrep, loopPs bool
 }
 
-// runsPgrep reports whether a command listed from index from on runs pgrep.
-func (p *toolDenyParser) runsPgrep(from int) bool {
-	for _, cmd := range p.cmds[min(from, len(p.cmds)):] {
-		if words := toolDenyCommandWords(cmd); len(words) > 0 && toolDenyBase(words[0]) == "pgrep" {
-			return true
+// sources reports, as toolDenyFrom bits, whether a command listed from index
+// from on runs pgrep or filters a ps listing.
+func (p *toolDenyParser) sources(from int) (found byte) {
+	for i := min(from, len(p.cmds)); i < len(p.cmds) && found != toolDenyFromPgrep|toolDenyFromPs; i++ {
+		if words := toolDenyCommandWords(p.cmds[i]); len(words) > 0 && toolDenyBase(words[0]) == "pgrep" {
+			found |= toolDenyFromPgrep
+		}
+		if p.psFilters[i] {
+			found |= toolDenyFromPs
 		}
 	}
-	return false
+	return found
 }
 
-func (p *toolDenyParser) stdinFrom(cmd int) {
-	if p.stdinPgreps == nil {
-		p.stdinPgreps = map[int]bool{}
+func (p *toolDenyParser) stdinFrom(cmd int, from byte) {
+	if p.stdinSources == nil {
+		p.stdinSources = map[int]byte{}
 	}
-	p.stdinPgreps[cmd] = true
+	p.stdinSources[cmd] |= from
 }
 
-// pgrepLoops returns, by index in cmds, whether a command is inside a while
-// or until loop whose done takes its standard input from pgrep
-// (stdinPgreps), or nil when no command's is. A read there is fed by pgrep
-// although the parser lists that pgrep after the loop's kill, or before the
-// done. Loops are matched to their done by nesting, for and select loops
-// included. A difference array keeps the marking linear.
-func (p *toolDenyParser) pgrepLoops() []bool {
-	if len(p.stdinPgreps) == 0 {
+// groupFrom records the standard input of a brace group or subshell, the
+// commands cmds[start:end]: { while read p; do kill $p; done; } < <(pgrep
+// node) (wi_135bd8782614e590). sourceLoops passes it to each done in the
+// group that has no redirect of its own.
+func (p *toolDenyParser) groupFrom(start, end int, from byte) {
+	if end > start {
+		p.groups = append(p.groups, toolDenyGroup{start, end, from})
+	}
+}
+
+// sourceLoops returns, by index in cmds, the toolDenyFrom bits of the
+// standard input of a command: its own (stdinSources), or that of a while
+// or until loop's done it is inside; or nil when no command's is from pgrep
+// or a filtered ps. A done with no redirect of its own inside a group in
+// p.groups takes the group's. A read there is fed by it although the parser
+// lists the source after the loop's kill, or before the done. Loops are
+// matched to their done by nesting, for and select loops included.
+// Difference arrays per source, for the loops and for the groups, keep the
+// marking linear however deep they nest.
+func (p *toolDenyParser) sourceLoops() []byte {
+	if len(p.stdinSources) == 0 && len(p.groups) == 0 {
 		return nil
 	}
-	diff := make([]int, len(p.cmds)+1)
-	var open []int // the index of each loop's first command, or -1 for for or select
+	var diff, cover [2][]int // by bit: toolDenyFromPgrep, toolDenyFromPs
+	for b := range diff {
+		diff[b] = make([]int, len(p.cmds)+1)
+		cover[b] = make([]int, len(p.cmds)+1)
+	}
+	for _, g := range p.groups {
+		for b := range cover {
+			if g.from&(1<<b) != 0 {
+				cover[b][g.start]++
+				cover[b][min(g.end, len(p.cmds))]--
+			}
+		}
+	}
+	var covered [2]int // the groups with each source around the command
+	var open []int     // the index of each loop's first command, or -1 for for or select
 	for i, words := range p.cmds {
+		for b := range covered {
+			covered[b] += cover[b][i]
+		}
 		if len(words) > 0 && words[0] == "done" {
+			from := p.stdinSources[i]
+			if !p.stdin[i].fed && !p.procStdin[i] {
+				for b := range covered {
+					if covered[b] > 0 {
+						from |= 1 << b
+					}
+				}
+			}
 			if n := len(open); n > 0 {
-				if at := open[n-1]; at >= 0 && p.stdinPgreps[i] {
-					diff[at]++
-					diff[i]--
+				if at := open[n-1]; at >= 0 {
+					for b := range diff {
+						if from&(1<<b) != 0 {
+							diff[b][at]++
+							diff[b][i]--
+						}
+					}
 				}
 				open = open[:n-1]
 			}
@@ -1295,10 +1390,16 @@ func (p *toolDenyParser) pgrepLoops() []bool {
 			}
 		}
 	}
-	in := make([]bool, len(p.cmds))
-	for i, n := 0, 0; i < len(p.cmds); i++ {
-		n += diff[i]
-		in[i] = n > 0
+	in := make([]byte, len(p.cmds))
+	for b := range diff {
+		for i, n := 0, 0; i < len(p.cmds); i++ {
+			if n += diff[b][i]; n > 0 {
+				in[i] |= 1 << b
+			}
+		}
+	}
+	for i, from := range p.stdinSources {
+		in[i] |= from // read p < <(pgrep node) with no loop
 	}
 	return in
 }
@@ -1368,11 +1469,24 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 		// done < <(pgrep node); procDepth, procCmd and procStart, the parens
 		// depth of that substitution while it is open, the index of the
 		// command it feeds and of its first command; hereFrom, the command
-		// count when a <<< here-string opened, or -1; herePgrep, the
-		// here-string of the command being read runs pgrep.
-		stdinRedir, procIn, herePgrep bool
+		// count when a <<< here-string opened, or -1; hereSources, the
+		// toolDenyFrom bits of the here-string of the command being read.
+		stdinRedir, procIn            bool
+		hereSources                   byte
 		procDepth, procCmd, procStart int
 		hereFrom                      = -1
+		// Brace groups and subshells (wi_135bd8782614e590): braces and
+		// subshells, the command count at each open one, a subshell pushed
+		// for every "(" that parens counts; group, a group spanning
+		// cmds[groupStart:groupEnd] has just closed and no word has followed,
+		// so a redirect now is the group's; procGroup, the open process
+		// substitution feeds that group rather than procCmd; procNext, the
+		// next "(" opens a process substitution, <( ) or >( ), and not a
+		// subshell, whatever it feeds.
+		braces, subshells          []int
+		group, procGroup, procNext bool
+		groupStart, groupEnd       int
+		procGStart, procGEnd       int
 		// Every word of the command so far is a keyword, so the next starts
 		// a command. Kept as words grows, never found by reading them again.
 		leads = true
@@ -1387,11 +1501,12 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 		if skipNext {
 			skipNext, stdinRedir = false, false
 			if hereFrom >= 0 {
-				herePgrep = herePgrep || p.runsPgrep(hereFrom)
+				hereSources |= p.sources(hereFrom)
 				hereFrom = -1
 			}
 			return
 		}
+		group = false
 		switch {
 		case array:
 			return
@@ -1425,10 +1540,14 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 		endWord()
 		skipNext, stdinRedir, hereFrom = false, false, -1
 		caseWait = 0
-		if herePgrep && len(words) > 0 {
-			p.stdinFrom(len(p.cmds))
+		switch {
+		case hereSources == 0:
+		case len(words) > 0:
+			p.stdinFrom(len(p.cmds), hereSources)
+		case group: // { …; } <<< "$(pgrep node)"
+			p.groupFrom(groupStart, groupEnd, hereSources)
 		}
-		herePgrep = false
+		hereSources = 0
 		if len(words) > 0 {
 			if fed || piped {
 				if p.stdin == nil {
@@ -1437,6 +1556,7 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 				in := toolDenyStdin{fed: true}
 				if piped {
 					in.from = pipeFrom
+					in.psFed = p.psFilters[pipeFrom-1] || p.stdin[pipeFrom-1].psFed
 				}
 				p.stdin[len(p.cmds)] = in
 			}
@@ -1529,21 +1649,33 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 				return pos
 			}
 			closing := procDepth > 0 && parens == procDepth
+			opened := -1
 			if parens > 0 {
 				parens--
+				if n := len(subshells); n > 0 {
+					opened, subshells = subshells[n-1], subshells[:n-1]
+				}
 			}
 			endCmd()
+			group = false
 			if closing {
-				// The process substitution feeding procCmd's standard input ends.
+				// The process substitution feeding procCmd's standard input,
+				// or the group's before it, ends.
 				procDepth = 0
-				if p.runsPgrep(procStart) {
-					p.stdinFrom(procCmd)
+				if from := p.sources(procStart); from != 0 {
+					if procGroup {
+						p.groupFrom(procGStart, procGEnd, from)
+					} else {
+						p.stdinFrom(procCmd, from)
+					}
 				}
+			} else if opened >= 0 {
+				group, groupStart, groupEnd = true, opened, len(p.cmds)
 			}
 			pos++
 		case c == '(':
-			proc := procIn
-			procIn = false
+			proc, sub := procIn, !procNext
+			procIn, procNext = false, false
 			if !inWord && strings.HasPrefix(s[pos:], "((") {
 				if end := p.arithmetic(pos+2, nest); end >= 0 {
 					pos = end
@@ -1557,11 +1689,25 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 				pos++
 				continue
 			}
-			before := len(p.cmds)
+			before, grouped := len(p.cmds), group
 			endCmd()
+			group = false
 			parens++
-			if proc && procDepth == 0 && len(p.cmds) > before {
+			if sub {
+				subshells = append(subshells, len(p.cmds))
+			} else {
+				subshells = append(subshells, -1) // <( ) or >( ): no group
+			}
+			if proc && procDepth == 0 && (len(p.cmds) > before || grouped) {
+				// done < <(pgrep node), or } < <(pgrep node) after a group.
 				procCmd, procDepth, procStart = len(p.cmds)-1, parens, len(p.cmds)
+				procGroup, procGStart, procGEnd = !(len(p.cmds) > before), groupStart, groupEnd
+				if !procGroup {
+					if p.procStdin == nil {
+						p.procStdin = map[int]bool{}
+					}
+					p.procStdin[procCmd] = true
+				}
 			}
 			pos++
 		case c == ' ' || c == '\t' || c == '\r':
@@ -1569,10 +1715,12 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 			pos++
 		case c == '\n':
 			endCmd()
+			group = false
 			pos = p.heredocs(pos+1, heredocs)
 			heredocs, docsFrom = nil, 0
 		case c == ';' || c == '|':
 			endCmd()
+			group = false
 			pos++
 			switch {
 			case c == '|' && pos < len(s) && s[pos] == '|': // "||" is not a pipe
@@ -1594,6 +1742,7 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 				skipNext = true
 			} else {
 				endCmd()
+				group = false
 				pos++
 			}
 		case c == '<' || c == '>':
@@ -1624,6 +1773,7 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 			skipNext = pos >= len(s) || s[pos] != '('
 			fed = fed || stdin && skipNext
 			procIn = c == '<' && target && !skipNext
+			procNext = !skipNext
 			stdinRedir = stdin && skipNext
 			if here && stdinRedir {
 				hereFrom = len(p.cmds) // the commands of its word come after
@@ -1634,9 +1784,16 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 			}
 		case c == '{' && !inWord && (pos+1 == len(s) || strings.IndexByte(" \t\n", s[pos+1]) >= 0):
 			endCmd()
+			group = false
+			braces = append(braces, len(p.cmds))
 			pos++
 		case c == '}' && !inWord:
 			endCmd()
+			group = false
+			if n := len(braces); n > 0 {
+				group, groupStart, groupEnd = true, braces[n-1], len(p.cmds)
+				braces = braces[:n-1]
+			}
 			pos++
 		case c == '\\':
 			if pos+1 < len(s) && s[pos+1] != '\n' {

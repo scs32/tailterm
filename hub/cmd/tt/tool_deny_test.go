@@ -2026,6 +2026,17 @@ var toolDenyRefused = []string{
 	`kill $(ps aux | grep node | awk '{print $2}')`,
 	`kill $(ps -ax | sed -n 's/ node$//p')`,
 	`for p in $(ps aux | grep node | awk '{print $2}'); do kill $p; done`,
+	// wi_135bd8782614e590: a kill fed by a filtered ps pipeline, directly,
+	// through xargs or through a read, and a read loop in a brace group or
+	// subshell fed by pgrep.
+	`ps aux | grep node | awk '{print $2}' | xargs kill`,
+	`ps -ef | grep node | head -1 | awk '{print $2}' | xargs kill -9`,
+	`ps aux | grep node | awk '{print $2}' | while read p; do kill $p; done`,
+	`ps aux | awk '/node/ {print $2}' | read p; kill $p`,
+	`while read p; do kill $p; done < <(ps aux | grep node | awk '{print $2}')`,
+	`{ while read p; do kill $p; done; } < <(pgrep node)`,
+	`( while read p; do kill $p; done ) < <(pgrep node)`,
+	`{ until ! read p; do kill $p; done; } <<< "$(pgrep node)"`,
 }
 
 // Safe forms and near misses: a PID from $!, a HUP to one PID, a process
@@ -2053,6 +2064,14 @@ var toolDenyAllowed = []string{
 	`kill $(cat job.pid)`,
 	`kill $(ps -o pid= -p 123)`,
 	`kill $(lsof -ti :5173)`,
+	// wi_135bd8782614e590: a ps pipeline that only prints, a read loop over
+	// it that kills nothing, a ps that no filter reads, and grouped loops
+	// over a PID file or that kill nothing.
+	`ps aux | grep node | awk '{print $2}'`,
+	`ps aux | grep node | awk '{print $2}' | while read p; do echo $p; done`,
+	`ps -o pid= -p 123 | xargs kill`,
+	`{ while read p; do kill $p; done; } < job.pid`,
+	`{ while read p; do echo $p; done; } < <(pgrep node)`,
 }
 
 // requireToolDenyReason checks a refusal's stderr: the rule and all four
@@ -2214,6 +2233,88 @@ func TestToolDenyRefuseLoops(t *testing.T) {
 		// Quoted text is not a loop or a substitution.
 		`echo 'for p in $(pgrep x); do kill $p; done'`,
 		`kill '$(ps aux | grep x)'`,
+	} {
+		if m := toolDenyClassify(command); toolDenyRefuses(m) || len(m) != 0 {
+			t.Errorf("%q: matches %s; want none", command, denyRuleNames(m))
+		}
+	}
+}
+
+// wi_135bd8782614e590 k1-k4: kills fed by a filtered ps pipeline, directly,
+// through xargs or through a read, and while or until read loops in a brace
+// group or subshell fed by pgrep. Text only: none of these is run.
+func TestToolDenyRefusePsPipes(t *testing.T) {
+	// The kind and the summary, fixed words only.
+	for command, want := range map[string][2]string{
+		`ps aux | grep secret | awk '{print $2}' | xargs kill`:                             {"ps", "ps | kill"},
+		`ps aux | grep secret | awk '{print $2}' | xargs kill -9`:                          {"ps", "ps | kill (+1 args)"},
+		`ps aux | grep secret | awk '{print $2}' | while read p; do kill $p; done`:         {"ps", "ps | read kill"},
+		`while read p; do kill $p; done < <(ps aux | grep secret | awk '{print $2}')`:      {"ps", "read $(ps) kill"},
+		`while read p; do kill $p; done <<< "$(ps aux | grep secret | awk '{print $2}')"`:  {"ps", "read $(ps) kill"},
+		`{ while read p; do kill $p; done; } < <(pgrep -f secret)`:                         {"pgrep", "read $(pgrep) kill"},
+		`( while read p; do kill $p; done ) <<< "$(pgrep secret)"`:                         {"pgrep", "read $(pgrep) kill"},
+		`{ while read p; do kill $p; done; } < <(ps aux | grep secret | awk '{print $2}')`: {"ps", "read $(ps) kill"},
+	} {
+		m := toolDenyClassify(command)
+		if len(m) != 1 || m[0].rule != toolDenyHostPkill || m[0].kind != want[0] || strings.Join(m[0].parts, " ") != want[1] {
+			t.Errorf("%q: matches %+v; want host-pkill %s %q", command, m, want[0], want[1])
+		}
+	}
+	for _, command := range []string{
+		// k1: any filter, other commands before or after it, through xargs
+		// with options, wrappers or a path, or straight into kill.
+		`ps aux | grep node | awk '{print $2}' | xargs -n1 kill -TERM`,
+		`ps -A | egrep node | cut -c1-6 | sort -u | xargs kill`,
+		`ps aux | head -50 | grep node | awk '{print $2}' | xargs kill`,
+		`/bin/ps aux | /usr/bin/grep node | awk '{print $2}' | xargs /bin/kill`,
+		`ps ax | sed -n 's/ node$//p' | xargs sudo kill`,
+		`ps aux | grep node | kill -9`,
+		// k2: a read fed by such a pipeline, in a while or until loop or
+		// not, piped in or on the loop's done.
+		`ps aux | grep node | while IFS= read -r pid; do kill -9 "$pid"; done`,
+		`ps aux | grep node | awk '{print $2}' | until ! read p; do kill $p; done`,
+		`ps aux | grep node | awk '{print $2}' | head -3 | while read p; do kill $p; done`,
+		`ps aux | grep node | awk '{print $2}' | read p && kill $p`,
+		`read p < <(ps aux | grep node | awk '{print $2}'); kill $p`,
+		`read p <<< "$(pgrep node)"; kill $p`,
+		// k3: a loop in a brace group or subshell, written in every usual way.
+		`{ while read -r p; do kill -9 "$p"; done } < <(pgrep -f node)`,
+		`(while read p; do kill $p; done) < <(pgrep node)`,
+		`( while read p; do kill $p; done ) <<< $(pgrep node)`,
+		`{ while read p; do kill $p; done; } 0< <(pgrep node)`,
+		`{ echo start; while read p; do kill $p; done; } < <(pgrep node)`,
+		`{ while read a; do while read b; do kill $b; done; done; } < <(pgrep node)`,
+		"{\n  while read p\n  do\n    kill $p\n  done\n} < <(pgrep node)",
+		`{ { while read p; do kill $p; done; }; } < <(pgrep node)`,
+		// Inside a shell or an eval.
+		`bash -c '{ while read p; do kill $p; done; } < <(pgrep x)'`,
+		`eval "ps aux | grep x | awk '{print \$2}' | xargs kill"`,
+	} {
+		if m := toolDenyClassify(command); !toolDenyRefuses(m) {
+			t.Errorf("%q: matches %s; want host-pkill", command, denyRuleNames(m))
+		}
+	}
+	for _, command := range []string{
+		// k4: a ps pipeline that only prints, or whose kill only probes.
+		`ps aux | grep node`,
+		`ps aux | grep node | wc -l`,
+		`ps aux | grep node | awk '{print $2}' | xargs echo kill`,
+		`ps aux | grep node | while read p; do kill -0 $p; done`,
+		// A ps that no filter reads, and a filter that reads no ps.
+		`ps -o pid= -p 123 | head -1 | xargs kill`,
+		`grep node job.pid | xargs kill`,
+		`ps aux | grep node; xargs kill < job.pid`,
+		// Grouped loops over a PID file, a recorded list or their own input.
+		`{ while read p; do kill $p; done; } < <(cat job.pid)`,
+		`( while read p; do kill $p; done ) <<< "$(cat job.pid)"`,
+		`{ while read p; do kill $p; done < job.pid; } < <(pgrep node)`,
+		`{ while read p; do kill $p; done < <(cat job.pid); } < <(pgrep node)`,
+		`{ echo a; } < <(pgrep node); while read p; do kill $p; done < job.pid`,
+		`{ while read p; do kill $p; done; } > out.log; pgrep node`,
+		`{ while read p; do kill -0 $p; done; } < <(pgrep node)`,
+		// A process substitution is not a group: its loop does not read the
+		// input given to the command after it.
+		`cat <(while read p; do kill $p; done) < <(pgrep node)`,
 	} {
 		if m := toolDenyClassify(command); toolDenyRefuses(m) || len(m) != 0 {
 			t.Errorf("%q: matches %s; want none", command, denyRuleNames(m))
