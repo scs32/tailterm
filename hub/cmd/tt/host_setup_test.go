@@ -1164,6 +1164,16 @@ func newDoctorHub(t *testing.T, answer func(path string, n int) string) *doctorH
 		case "500":
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprint(w, `{"error":"boom"}`)
+		case "busy":
+			// The hub's admission gate, as hub/internal/server sends it.
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":"this caller already has 4 hub requests in flight or waiting; run hub reads one at a time","code":"caller-busy"}`)
+		case "single-read-loop":
+			// A 429 with another code, which is not a request to retry.
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":"too many single-message reads from one caller","code":"single-read-loop"}`)
 		case "whoami":
 			fmt.Fprint(w, `{"node":"sandbox","user":"tester"}`)
 		case "agent":
@@ -1265,15 +1275,66 @@ func TestDoctorHubRetry(t *testing.T) {
 			t.Fatalf("whoami calls = %d, want 3", got)
 		}
 	})
-	t.Run("a 4xx fails with no retry", func(t *testing.T) {
-		newHostSandbox(t, "home")
-		hub := newDoctorHub(t, func(string, int) string { return "401" })
-		out, err := captureStdout(t, func() error { return cmdDoctor(readEnv()) })
-		if doctorExitCode(err) != 1 || !strings.Contains(err.Error(), "failed: hub") || !strings.Contains(out, "FAIL hub: hub unreachable: hub: 401 unauthorized") {
-			t.Fatalf("doctor with a 401 hub: %v\n%s", err, out)
+	// A 4xx is a wrong URL or token, or a refusal that a retry cannot fix;
+	// that includes a 429 whose code is not caller-busy.
+	for _, c := range []struct{ answer, fail string }{
+		{"401", "FAIL hub: hub unreachable: hub: 401 unauthorized"},
+		{"single-read-loop", "FAIL hub: hub unreachable: hub: 429 too many single-message reads from one caller"},
+	} {
+		t.Run("a 4xx fails with no retry: "+c.answer, func(t *testing.T) {
+			newHostSandbox(t, "home")
+			hub := newDoctorHub(t, func(string, int) string { return c.answer })
+			out, err := captureStdout(t, func() error { return cmdDoctor(readEnv()) })
+			if doctorExitCode(err) != 1 || !strings.Contains(err.Error(), "failed: hub") || !strings.Contains(out, c.fail) {
+				t.Fatalf("doctor with a %s hub: %v\n%s", c.answer, err, out)
+			}
+			if got := hub.count(whoami); got != 1 {
+				t.Fatalf("whoami calls = %d, want 1 (no retry on a 4xx)", got)
+			}
+		})
+	}
+	// The hub's 429 caller-busy answer asks for a retry after 1 s, so it is a
+	// failed try like a slow answer, not a client error.
+	t.Run("caller-busy once", func(t *testing.T) {
+		s := newHostSandbox(t, "home")
+		s.holdRelayLock()
+		// The production pause (2 s), which is longer than the 1 s the hub
+		// asks for.
+		doctorHubBackoff = 2 * time.Second
+		hub := newDoctorHub(t, func(path string, n int) string {
+			if path == whoami && n == 1 {
+				return "busy"
+			}
+			return "whoami"
+		})
+		start := time.Now()
+		out, code := s.run("--from", s.artifact("tt-v1"))
+		took := time.Since(start)
+		if code != 0 || !strings.Contains(out, "current    doctor") || !strings.Contains(out, "OK hub reachable (slow: answered on try 2 after ") || strings.Contains(out, "FAIL hub") {
+			t.Fatalf("host setup with a hub busy once exited %d:\n%s", code, out)
 		}
-		if got := hub.count(whoami); got != 1 {
-			t.Fatalf("whoami calls = %d, want 1 (no retry on a 4xx)", got)
+		if got := hub.count(whoami); got != 2 {
+			t.Fatalf("whoami calls = %d, want 2", got)
+		}
+		if took < doctorHubBackoff {
+			t.Fatalf("host setup took %v, less than the %v pause before the retry", took, doctorHubBackoff)
+		}
+		if n := strings.Count(out, "hub      "+hub.url); n != 1 {
+			t.Fatalf("status lines printed %d times, want once (the answering try only):\n%s", n, out)
+		}
+	})
+	t.Run("caller-busy on every try", func(t *testing.T) {
+		newHostSandbox(t, "home")
+		hub := newDoctorHub(t, func(string, int) string { return "busy" })
+		out, err := captureStdout(t, func() error { return cmdDoctor(readEnv()) })
+		if doctorExitCode(err) != 1 || !strings.Contains(err.Error(), "failed: hub") || !strings.Contains(out, "FAIL hub: hub unreachable: hub: 429 this caller already has 4 hub requests in flight or waiting") {
+			t.Fatalf("doctor with a hub busy on every try: %v\n%s", err, out)
+		}
+		if got := hub.count(whoami); got != doctorHubTries {
+			t.Fatalf("whoami calls = %d, want %d (busy is retried up to the bound)", got, doctorHubTries)
+		}
+		if strings.Count(out, "FAIL hub") != 1 || strings.Contains(out, "OK hub") {
+			t.Fatalf("want one FAIL hub and no OK hub:\n%s", out)
 		}
 	})
 	t.Run("agent read hangs once", func(t *testing.T) {

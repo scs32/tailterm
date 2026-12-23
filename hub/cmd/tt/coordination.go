@@ -11,6 +11,7 @@ import (
 	"github.com/scs32/tailterm/hub/internal/spawn"
 	"github.com/scs32/tailterm/hub/internal/teamplan"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -525,9 +526,16 @@ var (
 	doctorHubBackoff = 2 * time.Second
 )
 
+// doctorHubBusyCode is the code of the hub's 429 answer when this caller
+// already has its limit of requests in flight or waiting (callerBusyCode in
+// hub/internal/server). The hub asks for a retry after 1 s, which the
+// doctor's backoff already exceeds.
+const doctorHubBusyCode = "caller-busy"
+
 // doctorHubCheck is runDoctor's hub check. Each try runs writeStatus afresh,
 // with its own client and 5 s deadline, so one slow hub answer does not fail
-// the check. A 4xx answer (a wrong URL or token) fails at once. Only the
+// the check. A 4xx answer (a wrong URL or token) fails at once, except a 429
+// caller-busy answer, which is a failed try like a slow one. Only the
 // answering or last try's status lines are written.
 func doctorHubCheck(w io.Writer, e env) error {
 	start := time.Now()
@@ -546,7 +554,8 @@ func doctorHubCheck(w io.Writer, e env) error {
 			return nil
 		}
 		var refused *api.HTTPError
-		clientError := errors.As(err, &refused) && refused.Status >= 400 && refused.Status < 500
+		clientError := errors.As(err, &refused) && refused.Status >= 400 && refused.Status < 500 &&
+			!(refused.Status == http.StatusTooManyRequests && refused.Code == doctorHubBusyCode)
 		if clientError || try >= doctorHubTries || time.Since(start)+pause >= doctorHubWindow {
 			_, _ = w.Write(out.Bytes())
 			fmt.Fprintf(w, "FAIL hub: %v\n", err)
