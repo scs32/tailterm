@@ -21,7 +21,10 @@ package store
 // which is reported the same way queueWaitHostBound after its last move up the
 // host queue, once nothing is ahead of it (hostQueue; docs/stall-watch.md,
 // "Handler gate"). A gated wait whose condition is met also tells the primary
-// handler at once, as the team now waits for it.
+// handler at once, as the team now waits for it. A host wait also tells the
+// primary handler on the next tick once nothing is ahead of it after a move
+// up, or after what was ahead left with no ending report (queueWaitHostFree,
+// wi_ded4f8b27ffaf172): that handler grants the next host turn.
 
 import (
 	"context"
@@ -62,7 +65,22 @@ const teamQueueWaitColumnsSQL = `
  helper_seq INTEGER NOT NULL DEFAULT 0, handler_seq INTEGER NOT NULL DEFAULT 0,
  reason TEXT NOT NULL DEFAULT '', closed_at TEXT NOT NULL DEFAULT '',
  resume TEXT NOT NULL DEFAULT '' CHECK(resume IN ('','handler')),
+ ` + teamQueueWaitHostFreeColumnsSQL + `,
  PRIMARY KEY(task_id,entry_id,on_entry_id)`
+
+// teamQueueWaitHostFreeColumnsSQL keeps a host wait's host-free notice
+// (queueWaitHostFree): host_seen_moved_at is the wait's last move up as of a
+// tick that saw something ahead of it, empty when none has since its last
+// notice; host_freed_at and host_freed_seq are when the host freed up and the
+// notice that said so. Other kinds leave them empty.
+const teamQueueWaitHostFreeColumnsSQL = `host_seen_moved_at TEXT NOT NULL DEFAULT '', host_freed_at TEXT NOT NULL DEFAULT '', host_freed_seq INTEGER NOT NULL DEFAULT 0`
+
+// teamQueueWaitHostFreeColumns are added to a table made before them.
+var teamQueueWaitHostFreeColumns = []string{
+	"host_seen_moved_at TEXT NOT NULL DEFAULT ''",
+	"host_freed_at TEXT NOT NULL DEFAULT ''",
+	"host_freed_seq INTEGER NOT NULL DEFAULT 0",
+}
 
 const teamQueueWaitsIndexSQL = `CREATE INDEX IF NOT EXISTS team_queue_waits_open ON team_queue_waits(task_id) WHERE state IN ('waiting','met','orphaned');`
 
@@ -70,10 +88,11 @@ const teamQueueWaitsIndexSQL = `CREATE INDEX IF NOT EXISTS team_queue_waits_open
 // the resume column is added: an on_kind rebuild copies them.
 const teamQueueWaitCopyColumns = `task_id,entry_id,item_id,on_entry_id,on_item_id,paths_json,until,state,set_by,set_at,met_at,met_commit,notice_seq,helper_seq,handler_seq,reason,closed_at,resume`
 
-// migrateTeamQueueWaits creates the wait table, adds the resume column to
-// one created before it, and rebuilds one created before on_kind: SQLite
-// cannot widen the old condition check in place. An older row reads as an
-// automatic wait on an entry.
+// migrateTeamQueueWaits creates the wait table, adds the resume and host-free
+// columns to one created before them, and rebuilds one created before
+// on_kind: SQLite cannot widen the old condition check in place. An older row
+// reads as an automatic wait on an entry. An older hub ignores the host-free
+// columns, so a rollback needs no migration.
 func migrateTeamQueueWaits(tx *sql.Tx) error {
 	if _, err := tx.Exec(teamQueueWaitsSQL); err != nil {
 		return err
@@ -90,6 +109,19 @@ func migrateTeamQueueWaits(tx *sql.Tx) error {
 	if !hasResume {
 		if _, err := tx.Exec(`ALTER TABLE team_queue_waits ADD COLUMN resume TEXT NOT NULL DEFAULT '' CHECK(resume IN ('','handler'))`); err != nil {
 			return err
+		}
+	}
+	// A table made before on_kind holds no host wait: its rebuild below
+	// leaves these columns at their defaults.
+	for _, def := range teamQueueWaitHostFreeColumns {
+		has, err := column(strings.Fields(def)[0])
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := tx.Exec(`ALTER TABLE team_queue_waits ADD COLUMN ` + def); err != nil {
+				return err
+			}
 		}
 	}
 	hasKind, err := column("on_kind")
@@ -127,6 +159,12 @@ const (
 	// queueWaitHandlerMetSubject tells the primary handler at once that a
 	// gated wait is met and its team waits for the handler's resume.
 	queueWaitHandlerMetSubject = "A handler-gated queue wait is met and its team waits for your resume"
+	// queueWaitHostFreeSubject tells the primary handler on the next tick
+	// that nothing is ahead of a host wait any more (queueWaitHostFree).
+	queueWaitHostFreeSubject = "The test host freed up for a team waiting on host admission"
+	// queueWaitHostGrantsListed caps the host turn grants a host-free notice
+	// names, so its body stays within the envelope's limit.
+	queueWaitHostGrantsListed = 8
 
 	queueWaitNoCommit = "none recorded"
 	// queueWaitMaxReason caps wait_clear's reason.
@@ -709,6 +747,8 @@ type queueWaitRow struct {
 	until, state, reason, resume               string
 	setAt, metAt, metCommit                    string
 	noticeSeq, helperSeq, handlerSeq           int64
+	// A host wait's host-free record (teamQueueWaitHostFreeColumnsSQL).
+	hostSeenMovedAt, hostFreedAt string
 	// The waiting entry; waitingState is empty when its row is gone.
 	waitingState, waitingReleased, waitingOwner string
 	// hasLead: the waiting item has its own live team lead to tell.
@@ -847,7 +887,7 @@ func (w queueWaitRow) orphaned() string {
 // retried tick and a restarted hub read the durable state and post nothing
 // twice.
 func (s *Store) QueueWaitSweep(ctx context.Context, now time.Time) ([]QueueWaitStep, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT w.task_id,w.entry_id,w.item_id,w.on_entry_id,w.on_item_id,w.on_kind,w.paths_json,w.until,w.state,w.reason,w.resume,w.set_at,w.met_at,w.met_commit,w.notice_seq,w.helper_seq,w.handler_seq,
+	rows, err := s.db.QueryContext(ctx, `SELECT w.task_id,w.entry_id,w.item_id,w.on_entry_id,w.on_item_id,w.on_kind,w.paths_json,w.until,w.state,w.reason,w.resume,w.set_at,w.met_at,w.met_commit,w.notice_seq,w.helper_seq,w.handler_seq,w.host_seen_moved_at,w.host_freed_at,
  COALESCE(we.state,''),COALESCE(we.released_at,''),COALESCE(we.owner_integration_json,''),la.id IS NOT NULL,
  pe.id IS NOT NULL,COALESCE(pe.state,''),COALESCE(pe.released_at,''),COALESCE(pe.acceptance_json,''),COALESCE(pe.owner_integration_json,''),
  COALESCE(pi.status,''),COALESCE(rj.state,''),COALESCE(rj.record_json,'')
@@ -868,7 +908,7 @@ func (s *Store) QueueWaitSweep(ctx context.Context, now time.Time) ([]QueueWaitS
 	for rows.Next() {
 		var w queueWaitRow
 		var paths string
-		if err := rows.Scan(&w.task, &w.entry, &w.item, &w.onEntry, &w.onItem, &w.onKind, &paths, &w.until, &w.state, &w.reason, &w.resume, &w.setAt, &w.metAt, &w.metCommit, &w.noticeSeq, &w.helperSeq, &w.handlerSeq,
+		if err := rows.Scan(&w.task, &w.entry, &w.item, &w.onEntry, &w.onItem, &w.onKind, &paths, &w.until, &w.state, &w.reason, &w.resume, &w.setAt, &w.metAt, &w.metCommit, &w.noticeSeq, &w.helperSeq, &w.handlerSeq, &w.hostSeenMovedAt, &w.hostFreedAt,
 			&w.waitingState, &w.waitingReleased, &w.waitingOwner, &w.hasLead,
 			&w.predExists, &w.predState, &w.predReleased, &w.predAcceptance, &w.predOwner, &w.itemStatus, &w.jobState, &w.jobRecord); err != nil {
 			rows.Close()
@@ -933,8 +973,14 @@ func (s *Store) sweepQueueWait(ctx context.Context, w queueWaitRow, now time.Tim
 	switch w.state {
 	case api.TeamQueueWaitWaiting:
 		if w.onKind == api.TeamQueueWaitOnHost {
-			// Never met: only the handler's clear ends it.
-			return s.queueWaitGateDue(ctx, w, now, tellers)
+			// Never met: only the handler's clear ends it. The handler is
+			// told first when the host has freed up for it; the gate report
+			// then judges the same place.
+			step, place, err := s.queueWaitHostFree(ctx, w, now, tellers)
+			if err != nil || step != nil {
+				return step, err
+			}
+			return s.queueWaitGateDue(ctx, w, now, tellers, place)
 		}
 		if ok, commit, kind := w.met(); ok {
 			if !w.hasLead {
@@ -952,7 +998,7 @@ func (s *Store) sweepQueueWait(ctx context.Context, w queueWaitRow, now time.Tim
 		}
 	case api.TeamQueueWaitMet:
 		if w.gated() {
-			return s.queueWaitGateDue(ctx, w, now, tellers)
+			return s.queueWaitGateDue(ctx, w, now, tellers, nil)
 		}
 		return s.queueWaitIdle(ctx, w, now)
 	}
@@ -1318,8 +1364,9 @@ func (s *Store) queueWaitIdle(ctx context.Context, w queueWaitRow, now time.Time
 // and work do not matter: what is judged is the handler's silence. The report
 // goes once to the owner helper and the primary handler; the wait stays open
 // and listed, and only the handler's wait clear closes it. With neither to
-// tell, nothing is written and the next tick tries again.
-func (s *Store) queueWaitGateDue(ctx context.Context, w queueWaitRow, now time.Time, tellers func(string) (bool, bool, error)) (*QueueWaitStep, error) {
+// tell, nothing is written and the next tick tries again. read is a host
+// wait's place as this tick already read it, or nil.
+func (s *Store) queueWaitGateDue(ctx context.Context, w queueWaitRow, now time.Time, tellers func(string) (bool, bool, error), read *hostPlace) (*QueueWaitStep, error) {
 	if w.helperSeq != 0 || w.handlerSeq != 0 {
 		return nil, nil // already reported
 	}
@@ -1336,11 +1383,15 @@ func (s *Store) queueWaitGateDue(ctx context.Context, w queueWaitRow, now time.T
 	// silence is the queue's, not the handler's. Nothing is written then.
 	var moved time.Time
 	if host {
-		hq, err := readHostQueue(ctx, s.db, w.task, w.entry, w.item, w.setAt)
-		if err != nil {
-			return nil, err
+		if read == nil {
+			hq, err := readHostQueue(ctx, s.db, w.task, w.entry, w.item, w.setAt)
+			if err != nil {
+				return nil, err
+			}
+			place := hq.at(now)
+			read = &place
 		}
-		place := hq.at(now)
+		place := *read
 		if place.queued() || now.Before(place.due) {
 			return nil, nil
 		}
@@ -1413,4 +1464,170 @@ func (s *Store) queueWaitGateDue(ctx context.Context, w queueWaitRow, now time.T
 		return nil, err
 	}
 	return step, nil
+}
+
+// hostFreed decides whether a host wait is owed a host-free notice at place:
+// only once nothing is ahead of it. at is when the host freed up. gone reports
+// that what was ahead left with no ending report, which moves nothing
+// (hostQueue.at): the last tick that saw something ahead saw the same last
+// move, so the hub knows only that it freed up by now. Otherwise a move up
+// after the set time and after the last notice frees it at that move; a wait
+// set while nothing is ahead is owed nothing until a later move.
+func (w queueWaitRow) hostFreed(place hostPlace, now time.Time) (at time.Time, gone, ok bool) {
+	if place.queued() {
+		return time.Time{}, false, false
+	}
+	if w.hostSeenMovedAt != "" && !place.movedAt.After(parseTS(w.hostSeenMovedAt)) {
+		return now, true, true
+	}
+	last := parseTS(w.setAt)
+	if freed := parseTS(w.hostFreedAt); freed.After(last) {
+		last = freed
+	}
+	if place.movedAt.After(last) {
+		return place.movedAt, false, true
+	}
+	return time.Time{}, false, false
+}
+
+// queueWaitHostFree tells the primary handler, on the first tick that sees
+// it, that nothing the hub can see is ahead of a host wait any more
+// (wi_ded4f8b27ffaf172): that handler grants the next host turn, and the gate
+// report only follows the bound after the move. While something is ahead, the
+// wait's last move up is recorded once per move, so a holder that later
+// leaves with no ending report, which moves nothing, is still told once. The
+// notice and the record commit together, so a repeated tick and a restarted
+// hub post nothing twice. It grants, clears, resumes and revokes nothing, and
+// the waiting lead is not told. With no primary handler nothing is read or
+// written, and the place is left for the gate report to read. It returns the
+// place it read for that report.
+func (s *Store) queueWaitHostFree(ctx context.Context, w queueWaitRow, now time.Time, tellers func(string) (bool, bool, error)) (*QueueWaitStep, *hostPlace, error) {
+	if handler, _, err := tellers(w.task); err != nil || !handler {
+		return nil, nil, err
+	}
+	hq, err := readHostQueue(ctx, s.db, w.task, w.entry, w.item, w.setAt)
+	if err != nil {
+		return nil, nil, err
+	}
+	place := hq.at(now)
+	if place.queued() {
+		seen := ts(place.movedAt)
+		if w.hostSeenMovedAt == seen {
+			return nil, &place, nil // nothing changed: nothing is written
+		}
+		return nil, &place, s.queueWaitTx(ctx, w, func(tx *sql.Tx, _ api.Task) (bool, error) {
+			_, err := tx.ExecContext(ctx, `UPDATE team_queue_waits SET host_seen_moved_at=? WHERE task_id=? AND entry_id=? AND on_entry_id=? AND host_seen_moved_at=?`,
+				seen, w.task, w.entry, w.onEntry, w.hostSeenMovedAt)
+			return false, err
+		})
+	}
+	if _, _, ok := w.hostFreed(place, now); !ok {
+		return nil, &place, nil
+	}
+	var step *QueueWaitStep
+	err = s.queueWaitTx(ctx, w, func(tx *sql.Tx, task api.Task) (bool, error) {
+		// The record and the queue are judged again in the write: another
+		// tick may have told the handler, or the queue may have moved.
+		cur := w
+		if err := tx.QueryRowContext(ctx, `SELECT host_seen_moved_at,host_freed_at FROM team_queue_waits WHERE task_id=? AND entry_id=? AND on_entry_id=?`, w.task, w.entry, w.onEntry).Scan(&cur.hostSeenMovedAt, &cur.hostFreedAt); err != nil {
+			return false, err
+		}
+		hq, err := readHostQueue(ctx, tx, w.task, w.entry, w.item, w.setAt)
+		if err != nil {
+			return false, err
+		}
+		place := hq.at(now)
+		at, gone, ok := cur.hostFreed(place, now)
+		if !ok {
+			return false, nil
+		}
+		handler, err := queueWaitHandler(ctx, tx, task)
+		if err != nil || handler.ID == "" {
+			return false, err
+		}
+		grants, err := queueWaitHostGrantsText(ctx, tx, task.ID, now)
+		if err != nil {
+			return false, err
+		}
+		freed := fmt.Sprintf("The host freed up at %s, when what was ahead of it left the host queue.", ts(at))
+		refs := w.refs("queue_wait_host_free")
+		refs["freedAt"], refs["resume"] = ts(at), api.TeamQueueWaitResumeHandler
+		if gone {
+			freed = fmt.Sprintf("What was ahead of it closed, exited or was retired with no ending report, which moves nothing in the host queue: a tick saw it ahead after the wait's last move up at %s, and this tick, at %s, saw nothing ahead. The host freed up by then.",
+				cur.hostSeenMovedAt, ts(now))
+			refs["freedBy"] = "no-ending-report"
+		}
+		text := fmt.Sprintf("Queue entry %s (item %s) waits on host admission (Paused for: %s), and nothing the hub can see is ahead of it any more. %s %s "+
+			"This notice grants nothing: a granted team may still be running checks outside the host lock, so check each grant's team before the next grant "+
+			"(tt team queue schedule, then tt team queue schedule revoke or grant --item wi_ID). To admit the waiting team, send its lead the resume and clear the wait with "+
+			"tt team queue wait clear --task %s --entry %s --on %s. Nothing was cleared, resumed, granted or revoked, and the waiting lead was not told.",
+			w.entry, w.item, w.reason, freed, grants, w.task, w.entry, w.onEntry)
+		seq, err := s.postQueueWaitNotice(ctx, tx, task, handler, queueWaitHostFreeSubject, text, refs)
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE team_queue_waits SET host_seen_moved_at='',host_freed_at=?,host_freed_seq=? WHERE task_id=? AND entry_id=? AND on_entry_id=?`,
+			ts(at), seq, w.task, w.entry, w.onEntry); err != nil {
+			return false, err
+		}
+		step = &QueueWaitStep{TaskID: w.task, EntryID: w.entry, OnEntryID: w.onEntry, Action: "wait-host-free", MessageSeq: seq}
+		return true, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return step, &place, nil
+}
+
+// queueWaitHostGrantsText names the project's live host turn grants for a
+// host-free notice: each granted item with its status and whether its team is
+// closed. A grant is live while the host schedule is active; an expired or
+// cleared schedule has none.
+func queueWaitHostGrantsText(ctx context.Context, q queryRower, task string, now time.Time) (string, error) {
+	policy, err := loadQueueLanePolicy(ctx, q, task)
+	if err != nil {
+		return "", err
+	}
+	if policy == nil || policy.HostSchedule == nil {
+		return "No host schedule is set, so no host turn grant is live.", nil
+	}
+	if state := hostScheduleState(policy.HostSchedule, now); state != api.HostScheduleActive {
+		return "The host schedule is " + state + ", so no host turn grant is live.", nil
+	}
+	grants := policy.HostSchedule.Grants
+	if len(grants) == 0 {
+		return "The host schedule is active and holds no host turn grant.", nil
+	}
+	var parts []string
+	for i, g := range grants {
+		if i == queueWaitHostGrantsListed {
+			parts = append(parts, fmt.Sprintf("and %d more", len(grants)-i))
+			break
+		}
+		var status string
+		err := q.QueryRowContext(ctx, `SELECT status FROM work_items WHERE task_id=? AND id=?`, task, g.ItemID).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			status, err = "not found", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		// The item's team is closed once its lead row is closed or its lead
+		// run closed or exited (team_close.go).
+		var lead, agent string
+		team := "team open"
+		err = q.QueryRowContext(ctx, `SELECT l.state,COALESCE(a.status,'') FROM item_team_leads l LEFT JOIN agents a ON a.id=l.agent_id AND a.run_id=l.run_id WHERE l.task_id=? AND l.item_id=?`, task, g.ItemID).Scan(&lead, &agent)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			team, err = "no team launched", nil
+		case err != nil:
+		case lead == "closed" || agent == "" || agent == api.AgentClosed || agent == api.AgentExited:
+			team = "team closed"
+		}
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, fmt.Sprintf("%s (item status %s, %s, granted at %s)", g.ItemID, status, team, g.At))
+	}
+	return fmt.Sprintf("Live host turn grants (%d): %s.", len(grants), strings.Join(parts, "; ")), nil
 }

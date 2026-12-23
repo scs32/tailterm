@@ -1052,21 +1052,56 @@ hold the host at a time. Its bound follows the host queue, not the clock alone
   database handler's resume past its due time`. When the wait moved after it
   was set, the report names that time and carries a `movedAt` ref. The stall
   watch's handler-gate notice follows 30 minutes later.
+- **When the host frees up**, the primary database handler is told on the
+  next tick, not 60 minutes later (`wi_ded4f8b27ffaf172`). That handler grants
+  the next host turn. Before this, when a holder's run ended, only that run's
+  agent and the entry's leased handler were told. On 2026-12-23 the host sat
+  idle for an hour with a team waiting. The notice is `The test host freed up
+  for a team waiting on host admission`, directed to the primary handler only.
+  It comes once for each move up that leaves nothing ahead of the wait. It is
+  dated at that move and carries a `freedAt` ref. A holder that closed, exited
+  or was retired with no ending report moves nothing. Even so, if a tick saw
+  something ahead after the wait's last move and a later tick sees nothing
+  ahead with no new move, the handler is told once in the same way. That
+  notice is dated at the later tick and carries `freedBy: no-ending-report`.
+  The notice names the waiting entry and item and `Paused for: REASON`. It
+  lists each live host schedule grant, at most 8: the item, its status,
+  whether its team is open, closed or never launched, and when it was granted.
+  A cleared or expired schedule has no live grant. The notice says that it
+  grants nothing, that a granted team may still be running checks outside the
+  host lock, and that the handler must check each grant before the next one.
+  It clears, resumes, grants and revokes nothing. The waiting lead and the
+  owner helper are not told. A wait set while nothing is ahead gets no notice
+  until a later move. Of two waits in order, only the front one is told; the
+  one behind it is told when it reaches the front, for example when the
+  handler clears the first. The notice and its record commit together, so
+  repeated ticks and a hub restart post nothing twice. With no primary
+  handler, nothing is sent or recorded. A wait takes at most one step per tick:
+  if the notice and the 60 minute report fall due on the same tick, which
+  needs a hub outage longer than 60 minutes, the report follows on the next
+  tick. Otherwise the 60 minute report and the stall watch are unchanged.
 
 Only the handler's `wait clear` ends a host wait.
 
 Cost: one indexed read per tick, which returns nothing while no wait is open.
-A host wait past its first 60 minutes costs up to three more reads (the
-project's host waits, the waiting team's hosts and the runs on them; two when
-its team has no live member) in the wait sweep each tick, and the same three
-again inside the write when it reports. The stall watch makes the same reads
+A host wait costs up to three more reads in the wait sweep each tick: the
+project's host waits, the waiting team's hosts and the runs on them, or two
+when its team has no live member. The same reads are made again inside each
+write. Before the host-free notice, a host wait younger than 60 minutes cost
+none of these. It now costs them on every tick while the project has a primary
+handler, and still costs none when it has none. The 60 minute report reuses
+the tick's reads instead of making its own. A host wait's write transactions
+are: one when a tick first sees something ahead of it, one for each move up
+while it stays queued, and one for each notice. A tick that sees no new move
+writes nothing and takes no write lock. The stall watch makes the same reads
 for a running team with such a wait in each decision: once per tick, and once
 more inside the write for a project with something to write.
 A tick where nothing changes writes nothing and takes no write lock: a met
 condition whose entry has no lead yet is seen in that one read, and a wait to
 report while the project has no primary handler costs two more reads per
 project per tick. Each wait that changes state costs one write transaction,
-at most three times in its life. A met wait costs two more reads per tick
+at most three times in its life, apart from a host wait's host-free writes
+above. A met wait costs two more reads per tick
 until it resumes or the bound passes; a gated met wait whose team is active
 costs one read per tick until the handler clears it. A listing
 adds one indexed read for the project, not one per entry. The relay makes no
@@ -1080,7 +1115,10 @@ column is added to an existing table on open with an empty default, so a wait
 recorded before it is automatic. An older hub ignores the column: after a
 rollback a gated wait notifies as an automatic one, with the resume or rebase
 sentence, so the handler then tells the waiting lead that notice is not its
-resume.
+resume. The host-free columns `host_seen_moved_at`, `host_freed_at` and
+`host_freed_seq` are added to an existing table on open with empty defaults.
+An older hub ignores them, so a rollback needs no migration and sends no
+host-free notice.
 
 ## Team queue listing
 

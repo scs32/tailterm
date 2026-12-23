@@ -2563,6 +2563,11 @@ func TestQueueWaitHostQueueBoundRestartsOnEachMove(t *testing.T) {
 	if p := place(); p.queued() || p.position != 1 || !p.movedAt.Equal(ended) {
 		t.Fatalf("after the holder left %+v", p)
 	}
+	// The primary handler is told on that tick (wi_ded4f8b27ffaf172); the
+	// gate report still waits for the bound.
+	if steps := f.hostSweep(t); len(steps) != 1 || steps[0] != "wait-host-free" || len(f.hostReported(t, helper)) != 0 {
+		t.Fatalf("the tick the holder left: %v", steps)
+	}
 	f.clock = ended.Add(59 * time.Minute)
 	if steps := f.hostSweep(t); len(steps) != 0 {
 		t.Fatalf("59 minutes after the last move: %v", steps)
@@ -2695,6 +2700,13 @@ func TestQueueWaitHostQueueReleaseRunHolds(t *testing.T) {
 	report(nil)
 	if p := place(); !p.movedAt.Equal(departed) {
 		t.Fatalf("a repeat report moved the wait: %+v", p)
+	}
+	// The primary handler is told on the next tick (wi_ded4f8b27ffaf172).
+	if steps := f.hostSweep(t); len(steps) != 1 || steps[0] != "wait-host-free" || len(f.hostReported(t, helper)) != 0 {
+		t.Fatalf("the tick after the departure: %v", steps)
+	}
+	if got := f.hostFree(t, f.waiting.ID); len(got) != 1 || got[0].Envelope.Refs["freedAt"] != ts(departed) {
+		t.Fatalf("host-free notices %+v", got)
 	}
 	f.clock = departed.Add(queueWaitHostBound - time.Minute)
 	if steps := f.hostSweep(t); len(steps) != 0 || len(f.hostReported(t, helper)) != 0 {
@@ -2864,4 +2876,509 @@ func (f *waitFixture) count(t *testing.T, query string, args ...any) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// predTeam gives the predecessor item a live lead on the waiting team's host,
+// bound to its item and recorded as its team lead, as a team that holds the
+// host's matrix lock has.
+func (f *waitFixture) predTeam(t *testing.T) api.Agent {
+	t.Helper()
+	ref := api.MessageReference{TaskID: f.task.ID, Seq: f.orders[0].Seq}
+	a, err := f.s.AddAgent(f.ctx, f.task.ID, api.AddAgentRequest{Name: "pred-lead", AgentID: api.NewID("agt"), Host: "mini", Session: "pred-lead",
+		WorkItem: &api.AgentWorkItemRequest{ItemTaskID: f.task.ID, ItemID: f.items[0].ID, ItemRevision: f.items[0].Revision, WorkOrderMessage: ref, ContextBundle: syntheticPreparedContext(t, f.items[0], ref, syntheticHistory(f.items[0], f.orders[0]))}}, f.by)
+	if err != nil {
+		t.Fatalf("admit pred-lead: %v", err)
+	}
+	f.exec(t, `UPDATE agents SET status='running',last_seen_at=? WHERE id=?`, ts(f.clock), a.ID)
+	f.exec(t, `INSERT INTO item_team_leads(task_id,item_id,agent_id,run_id,revision,state) VALUES(?,?,?,?,1,'running')`, f.task.ID, f.items[0].ID, a.ID, a.RunID)
+	return a
+}
+
+// closeTeam closes an item's team as tt close --team leaves it: the lead row
+// closed and its runs closed.
+func (f *waitFixture) closeTeam(t *testing.T, item string, runs ...api.Agent) {
+	t.Helper()
+	f.exec(t, `UPDATE item_team_leads SET state='closed',revision=revision+1 WHERE task_id=? AND item_id=?`, f.task.ID, item)
+	for _, a := range runs {
+		f.exec(t, `UPDATE agents SET status='closed' WHERE id=?`, a.ID)
+	}
+}
+
+// grantHost saves an active host schedule holding a grant for each item, as
+// schedule set and grant leave the stored lane policy.
+func (f *waitFixture) grantHost(t *testing.T, items ...string) {
+	t.Helper()
+	h := &api.TeamHostSchedule{Reason: "one matrix at a time", SetBy: f.handler.ID, SetAt: ts(f.clock), ExpiresAt: ts(f.clock.Add(24 * time.Hour))}
+	for _, item := range items {
+		h.Grants = append(h.Grants, api.TeamHostTurnGrant{ItemID: item, By: f.handler.ID, At: ts(f.clock), Reason: "turn for " + item})
+	}
+	raw, err := json.Marshal(api.TeamQueueLanePolicy{HostSchedule: h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(t, `INSERT INTO team_queue_settings(task_id,lane_policy_json) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET lane_policy_json=excluded.lane_policy_json`, f.task.ID, string(raw))
+}
+
+// hostFree is the host-free notices about one entry sent to the handler.
+func (f *waitFixture) hostFree(t *testing.T, entry string) []api.Message {
+	t.Helper()
+	var out []api.Message
+	for _, m := range f.notices(t, f.handler, queueWaitHostFreeSubject) {
+		if m.Envelope.Refs["entry"] == entry {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// sweepAll runs one wait sweep and returns each entry's actions.
+func (f *waitFixture) sweepAll(t *testing.T) map[string][]string {
+	t.Helper()
+	steps, err := f.s.QueueWaitSweep(f.ctx, f.clock)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	out := map[string][]string{}
+	for _, step := range steps {
+		if step.MessageSeq == 0 {
+			t.Fatalf("step %+v", step)
+		}
+		out[step.EntryID] = append(out[step.EntryID], step.Action)
+	}
+	return out
+}
+
+// hostRecord is the waiting entry's host-free columns.
+func (f *waitFixture) hostRecord(t *testing.T, entry string) (seen, freed string, seq int64) {
+	t.Helper()
+	if err := f.s.db.QueryRow(`SELECT host_seen_moved_at,host_freed_at,host_freed_seq FROM team_queue_waits WHERE task_id=? AND entry_id=? AND on_entry_id=?`, f.task.ID, entry, api.TeamQueueWaitHostKey).Scan(&seen, &freed, &seq); err != nil {
+		t.Fatal(err)
+	}
+	return seen, freed, seq
+}
+
+// sweepWithoutWriteLock runs one sweep while the write lock is held and
+// fails if the sweep waits for it or takes a step.
+func (f *waitFixture) sweepWithoutWriteLock(t *testing.T) {
+	t.Helper()
+	f.s.writeMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		steps, err := f.s.QueueWaitSweep(f.ctx, f.clock)
+		if err == nil && len(steps) != 0 {
+			err = fmt.Errorf("steps %v", steps)
+		}
+		done <- err
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		err = errors.New("the sweep waited for the write lock")
+	}
+	f.s.writeMu.Unlock()
+	if err != nil {
+		<-done
+		t.Fatal(err)
+	}
+}
+
+func (f *waitFixture) itemStatus(t *testing.T, item string) string {
+	t.Helper()
+	var status string
+	if err := f.s.db.QueryRow(`SELECT status FROM work_items WHERE task_id=? AND id=?`, f.task.ID, item).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	return status
+}
+
+// wi_ded4f8b27ffaf172 h1, h3, h4, h5 (the incident of 2026-12-23): the host
+// holder's matrix run ends, then its team closes, while one entry waits on
+// host admission. The primary handler is told on the next tick, once, in a
+// directed notice naming the waiting entry and item, when the host freed up
+// and each live grant with its item's status and closed team. Nothing is
+// granted, cleared, resumed or revoked, the waiting lead and the owner helper
+// are not told, repeated ticks and a restart post nothing more, and the
+// 60 minute report still follows the bound after the move.
+func TestQueueWaitHostFreeTellsHandlerOnNextTick(t *testing.T) {
+	f := newWaitFixture(t)
+	f.team(t)
+	helper := f.helper(t)
+	predLead := f.predTeam(t)
+	holder := f.hostRun(t, "holder-verifier", "mini")
+	f.lockReport(t, holder, holderWait(f.items[0].ID, f.clock))
+	f.grantHost(t, f.items[0].ID)
+	f.clock = f.clock.Add(time.Minute)
+	setAt := f.clock
+	f.setOn(t, api.TeamQueueWaitHostKey, "", "")
+	before := f.messageCount(t)
+	for _, after := range []time.Duration{1, 10, 20} {
+		f.clock = setAt.Add(after * time.Minute)
+		if steps := f.sweep(t); len(steps) != 0 {
+			t.Fatalf("queued %v minutes in: %v", after, steps)
+		}
+	}
+	if seen, freed, seq := f.hostRecord(t, f.waiting.ID); seen != ts(setAt) || freed != "" || seq != 0 || f.messageCount(t) != before {
+		t.Fatalf("while queued: seen %q freed %q seq %d, %d messages", seen, freed, seq, f.messageCount(t)-before)
+	}
+	// The holder's matrix ends, then its team is closed with no handoff.
+	f.clock = setAt.Add(30 * time.Minute)
+	ended := f.clock
+	f.lockReport(t, holder, nil)
+	f.clock = ended.Add(5 * time.Second)
+	f.closeTeam(t, f.items[0].ID, holder, predLead)
+	f.clock = ended.Add(15 * time.Second)
+	if steps := f.sweep(t); len(steps) != 1 || steps[0] != "wait-host-free" {
+		t.Fatalf("next tick after the matrix ended: %v", steps)
+	}
+	got := f.hostFree(t, f.waiting.ID)
+	if len(got) != 1 {
+		t.Fatalf("%d host-free notices", len(got))
+	}
+	text, refs := got[0].Envelope.Body.Text, got[0].Envelope.Refs
+	for _, want := range []string{
+		"Queue entry " + f.waiting.ID + " (item " + f.items[1].ID + ") waits on host admission (Paused for: " + waitPause + ")",
+		"nothing the hub can see is ahead of it any more",
+		"The host freed up at " + ts(ended) + ", when what was ahead of it left the host queue.",
+		"Live host turn grants (1): " + f.items[0].ID + " (item status " + f.itemStatus(t, f.items[0].ID) + ", team closed, granted at " + ts(setAt.Add(-time.Minute)) + ").",
+		"This notice grants nothing: a granted team may still be running checks outside the host lock, so check each grant's team before the next grant",
+		fmt.Sprintf("tt team queue wait clear --task %s --entry %s --on host", f.task.ID, f.waiting.ID),
+		"Nothing was cleared, resumed, granted or revoked, and the waiting lead was not told.",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("notice lacks %q: %s", want, text)
+		}
+	}
+	if got[0].To != f.handler.ID || refs["activity"] != "queue_wait_host_free" || refs["freedAt"] != ts(ended) || refs["freedBy"] != "" || refs["predecessorKind"] != api.TeamQueueWaitOnHost ||
+		refs["entry"] != f.waiting.ID || refs["item"] != f.items[1].ID || refs["resume"] != api.TeamQueueWaitResumeHandler {
+		t.Fatalf("to %s refs %v", got[0].To, refs)
+	}
+	if seen, freed, seq := f.hostRecord(t, f.waiting.ID); seen != "" || freed != ts(ended) || seq != got[0].Seq {
+		t.Fatalf("after the notice: seen %q freed %q seq %d", seen, freed, seq)
+	}
+	// Nothing else was told or changed.
+	if f.messageCount(t) != before+1 || len(f.notices(t, helper, queueWaitHostFreeSubject)) != 0 || f.state(t) != api.TeamQueueWaitWaiting {
+		t.Fatalf("%d messages, state %s", f.messageCount(t)-before, f.state(t))
+	}
+	if policy, err := loadQueueLanePolicy(f.ctx, f.s.db, f.task.ID); err != nil || policy.HostSchedule.Grant(f.items[0].ID) == nil {
+		t.Fatalf("the grant changed: %+v %v", policy, err)
+	}
+	if listed := f.waitingEntry(t); len(listed.Waits) != 1 || listed.Waits[0].OnKind != api.TeamQueueWaitOnHost {
+		t.Fatalf("the wait changed: %+v", listed.Waits)
+	}
+	for i := 0; i < 3; i++ {
+		f.clock = f.clock.Add(15 * time.Second)
+		f.sweepWithoutWriteLock(t)
+	}
+	f.reopen(t)
+	f.clock = f.clock.Add(15 * time.Second)
+	if steps := f.sweep(t); len(steps) != 0 || len(f.hostFree(t, f.waiting.ID)) != 1 {
+		t.Fatalf("after a reopen: %v", steps)
+	}
+	// The 60 minute report is unchanged: the bound after the move.
+	f.clock = ended.Add(queueWaitHostBound - time.Minute)
+	if steps := f.sweep(t); len(steps) != 0 {
+		t.Fatalf("before the bound: %v", steps)
+	}
+	f.clock = ended.Add(queueWaitHostBound)
+	if steps := f.sweep(t); len(steps) != 1 || steps[0] != "wait-overdue" {
+		t.Fatalf("at the bound: %v", steps)
+	}
+	for _, to := range []api.Agent{helper, f.handler} {
+		if got := f.hostReported(t, to); len(got) != 1 || got[0].Envelope.Refs["movedAt"] != ts(ended) {
+			t.Fatalf("gate reports to %s: %+v", to.Name, got)
+		}
+	}
+	if len(f.hostFree(t, f.waiting.ID)) != 1 {
+		t.Fatal("a second host-free notice")
+	}
+}
+
+// wi_ded4f8b27ffaf172 h1, h5: two host waits in order. When the holder's run
+// ends only the front wait is told; the second is told once it reaches the
+// front, when the first is cleared, at the clear's time.
+func TestQueueWaitHostFreeTellsOnlyTheFrontWait(t *testing.T) {
+	f := newWaitFixture(t)
+	f.team(t)
+	f.predTeam(t)
+	holder := f.hostRun(t, "holder-verifier", "mini")
+	f.lockReport(t, holder, holderWait("wi_0000000000000077", f.clock))
+	first := api.TeamQueueRequest{RequestID: api.NewID("req"), Operation: "wait_set", EntryID: f.pred.ID, WaitOnEntryID: api.TeamQueueWaitHostKey, WaitReason: "behind the holder",
+		HandlerAgentID: f.handler.ID, HandlerRunID: f.handler.RunID}
+	if _, err := f.s.TeamQueueAction(f.ctx, f.task.ID, first); err != nil {
+		t.Fatal(err)
+	}
+	f.clock = f.clock.Add(time.Minute)
+	f.setOn(t, api.TeamQueueWaitHostKey, "", "")
+	f.clock = f.clock.Add(time.Minute)
+	if steps := f.sweepAll(t); len(steps) != 0 {
+		t.Fatalf("both queued: %v", steps)
+	}
+	f.clock = f.clock.Add(10 * time.Minute)
+	ended := f.clock
+	f.lockReport(t, holder, nil)
+	f.clock = ended.Add(15 * time.Second)
+	if steps := f.sweepAll(t); len(steps) != 1 || len(steps[f.pred.ID]) != 1 || steps[f.pred.ID][0] != "wait-host-free" {
+		t.Fatalf("after the holder left: %v", steps)
+	}
+	if front, second := f.hostFree(t, f.pred.ID), f.hostFree(t, f.waiting.ID); len(front) != 1 || len(second) != 0 || front[0].Envelope.Refs["freedAt"] != ts(ended) {
+		t.Fatalf("%d front and %d second notices", len(front), len(second))
+	}
+	// The second moved up behind the first: recorded, not told.
+	if seen, freed, _ := f.hostRecord(t, f.waiting.ID); seen != ts(ended) || freed != "" {
+		t.Fatalf("second record: seen %q freed %q", seen, freed)
+	}
+	f.clock = f.clock.Add(15 * time.Second)
+	if steps := f.sweepAll(t); len(steps) != 0 {
+		t.Fatalf("repeat: %v", steps)
+	}
+	f.clock = f.clock.Add(5 * time.Minute)
+	cleared := f.clock
+	if _, err := f.s.TeamQueueAction(f.ctx, f.task.ID, api.TeamQueueRequest{RequestID: api.NewID("req"), Operation: "wait_clear", EntryID: f.pred.ID, WaitOnEntryID: api.TeamQueueWaitHostKey,
+		HandlerAgentID: f.handler.ID, HandlerRunID: f.handler.RunID}); err != nil {
+		t.Fatal(err)
+	}
+	f.clock = cleared.Add(15 * time.Second)
+	if steps := f.sweepAll(t); len(steps) != 1 || len(steps[f.waiting.ID]) != 1 || steps[f.waiting.ID][0] != "wait-host-free" {
+		t.Fatalf("after the front cleared: %v", steps)
+	}
+	second := f.hostFree(t, f.waiting.ID)
+	if len(second) != 1 || second[0].Envelope.Refs["freedAt"] != ts(cleared) || !strings.Contains(second[0].Envelope.Body.Text, "The host freed up at "+ts(cleared)) ||
+		!strings.Contains(second[0].Envelope.Body.Text, "No host schedule is set, so no host turn grant is live.") {
+		t.Fatalf("second notice %+v", second)
+	}
+	f.clock = f.clock.Add(15 * time.Second)
+	if steps := f.sweepAll(t); len(steps) != 0 || len(f.hostFree(t, f.pred.ID)) != 1 {
+		t.Fatalf("after both: %v", steps)
+	}
+}
+
+// wi_ded4f8b27ffaf172 h3, h5: a run that ends while its item's grant and team
+// are still live. The handler is told, the notice names the grant with its
+// team open and says the granted team may still run checks outside the host
+// lock, and the grant stays.
+func TestQueueWaitHostFreeWithALiveGrantAndTeam(t *testing.T) {
+	f := newWaitFixture(t)
+	f.team(t)
+	f.predTeam(t)
+	holder := f.hostRun(t, "holder-verifier", "mini")
+	f.lockReport(t, holder, holderWait(f.items[0].ID, f.clock))
+	f.grantHost(t, f.items[0].ID, "wi_0000000000000077")
+	granted := f.clock
+	f.setOn(t, api.TeamQueueWaitHostKey, "", "")
+	f.clock = f.clock.Add(time.Minute)
+	f.sweep(t)
+	f.clock = f.clock.Add(20 * time.Minute)
+	ended := f.clock
+	f.lockReport(t, holder, nil)
+	f.clock = ended.Add(15 * time.Second)
+	if steps := f.sweep(t); len(steps) != 1 || steps[0] != "wait-host-free" {
+		t.Fatalf("steps %v", steps)
+	}
+	got := f.hostFree(t, f.waiting.ID)
+	if len(got) != 1 {
+		t.Fatalf("%d notices", len(got))
+	}
+	want := fmt.Sprintf("Live host turn grants (2): %s (item status %s, team open, granted at %s); wi_0000000000000077 (item status not found, no team launched, granted at %s).",
+		f.items[0].ID, f.itemStatus(t, f.items[0].ID), ts(granted), ts(granted))
+	if text := got[0].Envelope.Body.Text; !strings.Contains(text, want) || !strings.Contains(text, "a granted team may still be running checks outside the host lock") {
+		t.Fatalf("notice lacks %q: %s", want, text)
+	}
+	if policy, err := loadQueueLanePolicy(f.ctx, f.s.db, f.task.ID); err != nil || len(policy.HostSchedule.Grants) != 2 {
+		t.Fatalf("grants changed: %+v %v", policy, err)
+	}
+	// An expired schedule has no live grant.
+	text, err := queueWaitHostGrantsText(f.ctx, f.s.db, f.task.ID, granted.Add(25*time.Hour))
+	if err != nil || text != "The host schedule is expired, so no host turn grant is live." {
+		t.Fatalf("expired: %q %v", text, err)
+	}
+}
+
+// wi_ded4f8b27ffaf172 h2, h5: a holder that closed, exited or was retired
+// with no ending report moves nothing, but it leaves nothing ahead of a wait
+// a tick saw queued: the handler is told once, saying so. The 60 minute
+// report still runs from the set time, as before. After an earlier move that
+// left the wait still queued, such a holder's leaving is told the same way,
+// not dated at that earlier move.
+func TestQueueWaitHostFreeHolderGoneWithoutEndingReport(t *testing.T) {
+	for _, gone := range []string{api.AgentClosed, api.AgentExited, api.AgentRetired} {
+		t.Run(gone, func(t *testing.T) {
+			f := newWaitFixture(t)
+			f.team(t)
+			helper := f.helper(t)
+			holder := f.hostRun(t, "holder-verifier", "mini")
+			f.lockReport(t, holder, holderWait(f.items[0].ID, f.clock))
+			setAt := f.clock
+			f.setOn(t, api.TeamQueueWaitHostKey, "", "")
+			f.clock = setAt.Add(time.Minute)
+			if steps := f.sweep(t); len(steps) != 0 {
+				t.Fatalf("queued: %v", steps)
+			}
+			f.clock = setAt.Add(20 * time.Minute)
+			f.exec(t, `UPDATE agents SET status=? WHERE id=?`, gone, holder.ID)
+			f.clock = setAt.Add(20*time.Minute + 15*time.Second)
+			seen := f.clock
+			if steps := f.sweep(t); len(steps) != 1 || steps[0] != "wait-host-free" {
+				t.Fatalf("after the holder went: %v", steps)
+			}
+			got := f.hostFree(t, f.waiting.ID)
+			if len(got) != 1 {
+				t.Fatalf("%d notices", len(got))
+			}
+			text, refs := got[0].Envelope.Body.Text, got[0].Envelope.Refs
+			for _, want := range []string{"closed, exited or was retired with no ending report, which moves nothing in the host queue",
+				"a tick saw it ahead after the wait's last move up at " + ts(setAt), "this tick, at " + ts(seen) + ", saw nothing ahead", "No host schedule is set"} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("notice lacks %q: %s", want, text)
+				}
+			}
+			if refs["freedAt"] != ts(seen) || refs["freedBy"] != "no-ending-report" {
+				t.Fatalf("refs %v", refs)
+			}
+			for i := 0; i < 3; i++ {
+				f.clock = f.clock.Add(time.Minute)
+				f.sweepWithoutWriteLock(t)
+			}
+			f.clock = setAt.Add(queueWaitHostBound)
+			if steps := f.sweep(t); len(steps) != 1 || steps[0] != "wait-overdue" {
+				t.Fatalf("at the bound: %v", steps)
+			}
+			if got := f.hostReported(t, helper); len(got) != 1 || got[0].Envelope.Refs["movedAt"] != "" {
+				t.Fatalf("gate reports %+v", got)
+			}
+			if len(f.hostFree(t, f.waiting.ID)) != 1 {
+				t.Fatal("told twice")
+			}
+		})
+	}
+	t.Run("after an earlier move", func(t *testing.T) {
+		f := newWaitFixture(t)
+		f.team(t)
+		holder := f.hostRun(t, "holder-verifier", "mini")
+		f.lockReport(t, holder, holderWait(f.items[0].ID, f.clock))
+		earlier := api.TeamQueueRequest{RequestID: api.NewID("req"), Operation: "wait_set", EntryID: f.pred.ID, WaitOnEntryID: api.TeamQueueWaitHostKey, WaitReason: "first in line",
+			HandlerAgentID: f.handler.ID, HandlerRunID: f.handler.RunID}
+		if _, err := f.s.TeamQueueAction(f.ctx, f.task.ID, earlier); err != nil {
+			t.Fatal(err)
+		}
+		f.clock = f.clock.Add(time.Minute)
+		f.setOn(t, api.TeamQueueWaitHostKey, "", "")
+		f.clock = f.clock.Add(time.Minute)
+		f.sweep(t)
+		f.clock = f.clock.Add(5 * time.Minute)
+		moved := f.clock
+		if _, err := f.s.TeamQueueAction(f.ctx, f.task.ID, api.TeamQueueRequest{RequestID: api.NewID("req"), Operation: "wait_clear", EntryID: f.pred.ID, WaitOnEntryID: api.TeamQueueWaitHostKey}); err != nil {
+			t.Fatal(err)
+		}
+		f.clock = moved.Add(15 * time.Second)
+		if steps := f.sweep(t); len(steps) != 0 {
+			t.Fatalf("moved up, still behind the holder: %v", steps)
+		}
+		if seen, _, _ := f.hostRecord(t, f.waiting.ID); seen != ts(moved) {
+			t.Fatalf("seen %q after the move", seen)
+		}
+		f.clock = moved.Add(10 * time.Minute)
+		f.exec(t, `UPDATE agents SET status='closed' WHERE id=?`, holder.ID)
+		f.clock = moved.Add(10*time.Minute + 15*time.Second)
+		if steps := f.sweep(t); len(steps) != 1 || steps[0] != "wait-host-free" {
+			t.Fatalf("after the holder closed: %v", steps)
+		}
+		got := f.hostFree(t, f.waiting.ID)
+		if len(got) != 1 || got[0].Envelope.Refs["freedBy"] != "no-ending-report" || got[0].Envelope.Refs["freedAt"] != ts(f.clock) ||
+			!strings.Contains(got[0].Envelope.Body.Text, "last move up at "+ts(moved)) {
+			t.Fatalf("notice %+v", got)
+		}
+	})
+}
+
+// wi_ded4f8b27ffaf172 h4, h5: a wait set while nothing is ahead posts and
+// writes nothing, tick after tick, until a later move; each later move that
+// leaves nothing ahead is told once, across repeated ticks and hub restarts;
+// a queued tick that sees no new move writes nothing; and with no primary
+// handler nothing is read for the notice or written, and the 60 minute report
+// is unchanged.
+func TestQueueWaitHostFreeOncePerMove(t *testing.T) {
+	f := newWaitFixture(t)
+	f.team(t)
+	helper := f.helper(t)
+	setAt := f.clock
+	f.setOn(t, api.TeamQueueWaitHostKey, "", "")
+	before := f.messageCount(t)
+	for _, after := range []time.Duration{1, 15, 30, 59} {
+		f.clock = setAt.Add(after * time.Minute)
+		f.sweepWithoutWriteLock(t)
+	}
+	if seen, freed, seq := f.hostRecord(t, f.waiting.ID); seen != "" || freed != "" || seq != 0 || f.messageCount(t) != before {
+		t.Fatalf("set while free: seen %q freed %q seq %d, %d messages", seen, freed, seq, f.messageCount(t)-before)
+	}
+	// The gate report at the set time's bound is unchanged.
+	f.clock = setAt.Add(queueWaitHostBound)
+	if steps := f.sweep(t); len(steps) != 1 || steps[0] != "wait-overdue" || len(f.hostReported(t, helper)) != 1 || len(f.hostFree(t, f.waiting.ID)) != 0 {
+		t.Fatalf("at the bound: %v", steps)
+	}
+	// A later holder comes: the first queued tick records it, later queued
+	// ticks write nothing.
+	holder := f.hostRun(t, "holder-verifier", "mini")
+	for move := 1; move <= 2; move++ {
+		f.clock = f.clock.Add(time.Minute)
+		f.lockReport(t, holder, holderWait(f.items[0].ID, f.clock))
+		f.clock = f.clock.Add(15 * time.Second)
+		if steps := f.sweep(t); len(steps) != 0 {
+			t.Fatalf("move %d queued: %v", move, steps)
+		}
+		f.clock = f.clock.Add(15 * time.Second)
+		f.sweepWithoutWriteLock(t)
+		f.clock = f.clock.Add(10 * time.Minute)
+		ended := f.clock
+		f.lockReport(t, holder, nil)
+		// A restart between the move and the next tick loses nothing.
+		f.reopen(t)
+		f.clock = ended.Add(15 * time.Second)
+		if steps := f.sweep(t); len(steps) != 1 || steps[0] != "wait-host-free" {
+			t.Fatalf("move %d: %v", move, steps)
+		}
+		got := f.hostFree(t, f.waiting.ID)
+		if len(got) != move || got[move-1].Envelope.Refs["freedAt"] != ts(ended) {
+			t.Fatalf("move %d: %d notices", move, len(got))
+		}
+		f.reopen(t)
+		for i := 0; i < 2; i++ {
+			f.clock = f.clock.Add(15 * time.Second)
+			f.sweepWithoutWriteLock(t)
+		}
+		if n := len(f.hostFree(t, f.waiting.ID)); n != move {
+			t.Fatalf("move %d: %d notices after repeats", move, n)
+		}
+	}
+	// With no primary handler the move is not told, and nothing is written.
+	f.exec(t, `UPDATE agents SET status='retired' WHERE id=?`, f.handler.ID)
+	f.clock = f.clock.Add(time.Minute)
+	f.lockReport(t, holder, holderWait(f.items[0].ID, f.clock))
+	f.clock = f.clock.Add(15 * time.Second)
+	f.sweepWithoutWriteLock(t)
+	f.clock = f.clock.Add(10 * time.Minute)
+	f.lockReport(t, holder, nil)
+	f.clock = f.clock.Add(15 * time.Second)
+	f.sweepWithoutWriteLock(t)
+	if seen, _, _ := f.hostRecord(t, f.waiting.ID); seen != "" || f.count(t, `SELECT count(*) FROM messages WHERE task_id=? AND json_extract(envelope,'$.subject')=?`, f.task.ID, queueWaitHostFreeSubject) != 2 {
+		t.Fatalf("no handler: seen %q", seen)
+	}
+}
+
+// wi_ded4f8b27ffaf172: a wait table made before the host-free columns gains
+// them on open, its rows kept with empty records, and a second open changes
+// nothing.
+func TestQueueWaitHostFreeColumnsMigrate(t *testing.T) {
+	f := newWaitFixture(t)
+	f.team(t)
+	f.setOn(t, api.TeamQueueWaitHostKey, "", "")
+	f.exec(t, `ALTER TABLE team_queue_waits DROP COLUMN host_seen_moved_at`)
+	f.exec(t, `ALTER TABLE team_queue_waits DROP COLUMN host_freed_at`)
+	f.exec(t, `ALTER TABLE team_queue_waits DROP COLUMN host_freed_seq`)
+	for i := 0; i < 2; i++ {
+		f.reopen(t)
+		if seen, freed, seq := f.hostRecord(t, f.waiting.ID); seen != "" || freed != "" || seq != 0 || f.state(t) != api.TeamQueueWaitWaiting {
+			t.Fatalf("open %d: seen %q freed %q seq %d", i, seen, freed, seq)
+		}
+	}
 }
