@@ -2931,6 +2931,22 @@ func (f *waitFixture) hostFree(t *testing.T, entry string) []api.Message {
 	return out
 }
 
+// hostFreeAll counts the hub's host-free notices to anyone.
+func (f *waitFixture) hostFreeAll(t *testing.T) int {
+	t.Helper()
+	msgs, err := f.s.ListMessages(f.ctx, f.task.ID, 0, "", 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, m := range msgs {
+		if m.Envelope != nil && m.Envelope.Subject == queueWaitHostFreeSubject && m.From.Node == api.BrokerNode {
+			n++
+		}
+	}
+	return n
+}
+
 // sweepAll runs one wait sweep and returns each entry's actions.
 func (f *waitFixture) sweepAll(t *testing.T) map[string][]string {
 	t.Helper()
@@ -3027,6 +3043,9 @@ func TestQueueWaitHostFreeTellsHandlerOnNextTick(t *testing.T) {
 	f.lockReport(t, holder, nil)
 	f.clock = ended.Add(5 * time.Second)
 	f.closeTeam(t, f.items[0].ID, holder, predLead)
+	// The holder's own run-ended notice (postMatrixRunEnded) is already
+	// posted; from here only the host-free notice may be added.
+	before = f.messageCount(t)
 	f.clock = ended.Add(15 * time.Second)
 	if steps := f.sweep(t); len(steps) != 1 || steps[0] != "wait-host-free" {
 		t.Fatalf("next tick after the matrix ended: %v", steps)
@@ -3360,8 +3379,8 @@ func TestQueueWaitHostFreeOncePerMove(t *testing.T) {
 	f.lockReport(t, holder, nil)
 	f.clock = f.clock.Add(15 * time.Second)
 	f.sweepWithoutWriteLock(t)
-	if seen, _, _ := f.hostRecord(t, f.waiting.ID); seen != "" || f.count(t, `SELECT count(*) FROM messages WHERE task_id=? AND json_extract(envelope,'$.subject')=?`, f.task.ID, queueWaitHostFreeSubject) != 2 {
-		t.Fatalf("no handler: seen %q", seen)
+	if seen, _, _ := f.hostRecord(t, f.waiting.ID); seen != "" || f.hostFreeAll(t) != 2 || len(f.hostFree(t, f.waiting.ID)) != 2 || len(f.notices(t, helper, queueWaitHostFreeSubject)) != 0 {
+		t.Fatalf("no handler: seen %q, %d host-free notices in all", seen, f.hostFreeAll(t))
 	}
 }
 
