@@ -122,6 +122,9 @@ export function createWorkItemsView({
     // relevant notice, so a failing or resetting hub cannot loop.
     fallbackReload = false,
     listScheduled = false,
+    // A repaint the presentation released while a read was loading. The
+    // read may end without a render of its own, so its end paints it.
+    heldRender = false,
     narrativeGeneration = 0,
     searchGeneration = 0,
     searchLoading = false,
@@ -129,7 +132,9 @@ export function createWorkItemsView({
   const searchHistory = new Map();
   const presentation = createViewRefreshPresentation({
     render: () => {
-      if (visible && (!loading || morePages)) render();
+      if (!visible) return;
+      if (!loading || morePages) render();
+      else heldRender = true;
     },
   });
   const project = (id) => tasks.find((t) => t.id === id);
@@ -155,6 +160,7 @@ export function createWorkItemsView({
     listCursor = null;
     followAgain = false;
     fallbackReload = false;
+    heldRender = false;
     subscription?.stop();
     subscription = null;
     itemScroll.interrupt();
@@ -377,7 +383,7 @@ export function createWorkItemsView({
       const itemsChanged = next !== items;
       items = next;
       loading = false;
-      if (tasksChanged) render();
+      if (tasksChanged || heldRender) render();
       else if (itemsChanged) updateList();
       if (itemsChanged && query.trim()) void enrichSearchHistory();
     } catch {
@@ -390,7 +396,12 @@ export function createWorkItemsView({
         if (fallback) fallbackReload = true;
         if (fallback || again) void reload();
         else if (followAgain) void follow();
-        else itemScroll.flush();
+        else {
+          // A control released during this read, which found no change or
+          // failed: its held repaint is painted now.
+          if (heldRender) render();
+          itemScroll.flush();
+        }
       }
     }
   }
@@ -447,6 +458,8 @@ export function createWorkItemsView({
     itemScroll.afterRender(frame);
   }
   function render() {
+    // A render, or the hold that defers it, carries any released repaint.
+    heldRender = false;
     if (!visible || !root) return;
     const renderKey = filterKey();
     const itemScrollFrame = itemScroll.beforeRender(renderKey);

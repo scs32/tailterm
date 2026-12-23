@@ -28,6 +28,9 @@ even if the select retains focus. Preserve the Board's existing protection for
 pointer-down through project selection, including cancellation and outside release.
 Existing drafts, decision retries, history, project navigation and closed-project
 read-only behavior remain compatible.
+A repaint held by an open control is painted once the control is released,
+even when the release lands while a read is in flight that then fails or finds
+no change (bug `wi_9d7a4731970dfd60`).
 
 Disclosure state is scoped to its view and relevant project context. Navigating
 explicitly to a closed project may reveal its entry. A later background update

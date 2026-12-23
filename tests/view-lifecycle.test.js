@@ -390,3 +390,151 @@ test("work item pagination keeps one project scope while a new filter is pending
   assert.doesNotMatch(el.innerHTML, /Old project result/);
   view.hide();
 });
+
+// A Bugs or Features view whose project dropdown can be held and released,
+// and whose changes read waits until the test settles it.
+async function heldDropdownView(kind) {
+  const windowListeners = {},
+    rootListeners = {},
+    previousAddEventListener = globalThis.addEventListener;
+  let html = "",
+    renders = 0,
+    goal = "MARKER-A",
+    gate = null;
+  const nodes = new Map();
+  const node = () => ({
+    value: "",
+    dataset: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const el = {
+    firstElementChild: {},
+    get innerHTML() {
+      return html;
+    },
+    set innerHTML(value) {
+      html = value;
+      renders++;
+    },
+    addEventListener: (type, fn) => (rootListeners[type] ??= []).push(fn),
+    removeEventListener() {},
+    contains: () => false,
+    querySelector(q) {
+      if (q === ":popover-open" || q === ".work-items-main") return null;
+      if (!nodes.has(q)) nodes.set(q, node());
+      return nodes.get(q);
+    },
+    querySelectorAll: () => [],
+  };
+  const client = {
+    cacheStatus: () => ({ label: "" }),
+    listTasks: async () => [
+      { id: "tsk_1", name: "P", goal, status: "open", agents: [] },
+    ],
+    listWorkItems: async () => ({ items: [], next: 0, cursor: "1.1" }),
+    listWorkItemChanges: async () => {
+      if (gate && (await gate.promise) === "fail")
+        throw new Error("hub unavailable");
+      return { changes: true, items: [], cursor: "1.1" };
+    },
+    subscribe: () => ({ stop() {} }),
+  };
+  globalThis.addEventListener = (type, fn) =>
+    (windowListeners[type] ??= []).push(fn);
+  let view;
+  try {
+    view = createWorkItemsView({ kind, client: () => client });
+  } finally {
+    globalThis.addEventListener = previousAddEventListener;
+  }
+  view.mount(el);
+  await view.show("");
+  await settle();
+  const select = {
+    isConnected: true,
+    disabled: false,
+    matches: (q) => q === "select",
+    closest: (q) => (/select/.test(q) ? select : null),
+  };
+  return {
+    view,
+    html: () => html,
+    renders: () => renders,
+    open() {
+      rootListeners.pointerdown.forEach((fn) =>
+        fn({ button: 0, pointerId: 1, target: select }),
+      );
+    },
+    release() {
+      rootListeners.focusout.forEach((fn) => fn({ target: select }));
+      windowListeners.pointerup.forEach((fn) =>
+        fn({ type: "pointerup", pointerId: 1 }),
+      );
+    },
+    // New data arrives by a reload; its changes read waits on the gate.
+    async arrive() {
+      gate = deferred();
+      goal = "MARKER-B";
+      await view.reload();
+      await settle();
+    },
+    endRead(fail = false) {
+      const pending = gate;
+      gate = null;
+      pending.resolve(fail ? "fail" : "ok");
+    },
+  };
+}
+const settle = () => new Promise((r) => setTimeout(r, 20));
+
+for (const kind of ["bug", "feature"]) {
+  for (const outcome of ["no change", "failed"]) {
+    test(`${kind} view paints a held repaint released during a changes read that ${outcome === "failed" ? "fails" : "finds no change"}`, async () => {
+      const v = await heldDropdownView(kind);
+      assert.match(v.html(), /MARKER-A/);
+      v.open();
+      await v.arrive();
+      // The open dropdown holds the repaint of the new data.
+      assert.doesNotMatch(v.html(), /MARKER-B/);
+      const before = v.renders();
+      v.release();
+      await settle();
+      v.endRead(outcome === "failed");
+      await settle();
+      assert.match(v.html(), /MARKER-B/);
+      assert.equal(v.renders(), before + 1);
+      v.view.hide();
+    });
+  }
+
+  test(`${kind} view keeps an open dropdown's DOM past a changes read, then paints on release`, async () => {
+    const v = await heldDropdownView(kind);
+    v.open();
+    await v.arrive();
+    const before = v.renders();
+    v.endRead();
+    await settle();
+    assert.equal(v.renders(), before);
+    assert.doesNotMatch(v.html(), /MARKER-B/);
+    v.release();
+    await settle();
+    assert.match(v.html(), /MARKER-B/);
+    assert.equal(v.renders(), before + 1);
+    v.view.hide();
+  });
+
+  test(`${kind} view does not repaint after a changes read when nothing was held`, async () => {
+    const v = await heldDropdownView(kind);
+    await v.arrive();
+    // The reload painted the new data itself; its read finds no change.
+    assert.match(v.html(), /MARKER-B/);
+    const before = v.renders();
+    v.endRead();
+    await settle();
+    assert.equal(v.renders(), before);
+    v.view.hide();
+  });
+}
