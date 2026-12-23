@@ -1598,6 +1598,13 @@ func TestTeamRunnerUncertainSpawnHubRefusedRetriesWithoutTrace(t *testing.T) {
 				return
 			}
 			for outage := 1; outage <= tc.outages; outage++ {
+				// wi_b78b46ff15e7d71d s3: the first not-found read holds the
+				// member; the next, past uncertainRegistrationGrace, takes it
+				// back.
+				*now = now.Add(launchRetryMaxDelay)
+				if err := tick(); err == nil || !strings.Contains(err.Error(), "has no registration yet") || member().State != "uncertain" || hub.count("unattempt") != outage-1 {
+					t.Fatalf("outage %d first not-found read: %v unattempts=%d", outage, err, hub.count("unattempt"))
+				}
 				*now = now.Add(launchRetryMaxDelay)
 				_ = tick()
 				back := member()
@@ -5218,7 +5225,9 @@ func TestTeamRunnerSpawnRestoreTimeoutClosesStartingRegistrationWithoutTrace(t *
 // read-back, that meets a hub fault is remembered and tried again after the
 // backoff; the entry never fails meanwhile. A close that landed with its
 // answer lost reads back closed and is not sent again. A relay that
-// restarted has no record and keeps the never-respawn rule.
+// restarted has no record; the launch loop then reads the registration still
+// starting with no owned session and settles it the same way
+// (wi_b78b46ff15e7d71d s2).
 func TestTeamRunnerSpawnRestoreStartingCloseFaultRetries(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -5230,7 +5239,7 @@ func TestTeamRunnerSpawnRestoreStartingCloseFaultRetries(t *testing.T) {
 		{name: "close dropped", closes: 2},
 		{name: "close landed unanswered", landed: true, closes: 1},
 		{name: "read-back dropped", readBack: true, closes: 1},
-		{name: "close dropped then restart", restart: true, closes: 1},
+		{name: "close dropped then restart", restart: true, closes: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x := newRestoreFixture(t)
@@ -5279,18 +5288,23 @@ func TestTeamRunnerSpawnRestoreStartingCloseFaultRetries(t *testing.T) {
 			if tc.restart {
 				x.runner.retries = &launchRetryBook{}
 				// As the production check: the spawn created no session.
-				x.runner.owned = func(context.Context, env, api.Agent) error { return errors.New("exact owned session missing") }
-				if err := x.tick(t, launchRetryFirstDelay); err == nil || !strings.Contains(err.Error(), "never respawn") {
+				x.runner.owned = func(_ context.Context, _ env, a api.Agent) error {
+					if a.ID == old {
+						return errors.New("exact owned session missing")
+					}
+					return nil
+				}
+				if err := x.tick(t, launchRetryFirstDelay); err == nil || !strings.Contains(err.Error(), "closed before any session") || !strings.Contains(err.Error(), "registration is starting with no owned session") {
 					t.Fatalf("restarted relay: %v", err)
 				}
-				got, _ := x.entry(t)
-				if got.State != "failed" || x.hub.count("unattempt") != 0 || x.closes() != tc.closes {
-					t.Fatalf("restarted relay entry %s unattempts %d closes %d", got.State, x.hub.count("unattempt"), x.closes())
+				x.held(t, "after the restarted relay's close", "unstarted")
+				if x.hub.count("unattempt") != 1 || x.closes() != tc.closes {
+					t.Fatalf("restarted relay unattempts %d closes %d", x.hub.count("unattempt"), x.closes())
 				}
-				_ = x.tick(t, launchRetryMaxDelay)
-				if x.attempts != 1 {
-					t.Fatalf("respawned after a restart: %d attempts", x.attempts)
+				if err := x.tick(t, launchRetryMaxDelay); err != nil {
+					t.Fatal(err)
 				}
+				x.running(t, old)
 				return
 			}
 			if err := x.tick(t, launchRetryFirstDelay-time.Second); err != nil || x.hub.count("unattempt") != 0 {
@@ -5442,6 +5456,312 @@ func TestTeamRunnerSpawnAnsweredRestoreErrorFails(t *testing.T) {
 			}
 		})
 	}
+}
+
+// uncertainFixture is a restoreFixture whose first spawn sends its
+// registration and then reports a hub transport fault, as a spawn whose hub
+// answer was lost under slow writes. Its member stays uncertain with no
+// restore fault on record. land says whether the first registration reaches
+// the hub before the fault; landLate sends it afterwards. The owned-session
+// check finds no session for an identity in noSession; every later spawn
+// registers normally.
+type uncertainFixture struct {
+	*restoreFixture
+	first     map[string]string
+	context   []byte
+	noSession map[string]bool
+}
+
+func newUncertainFixture(t *testing.T, land bool) *uncertainFixture {
+	t.Helper()
+	u := &uncertainFixture{restoreFixture: newRestoreFixture(t), noSession: map[string]bool{}}
+	x := u.restoreFixture
+	refused := &url.Error{Op: "Post", URL: x.hub.srv.URL + "/v1/tasks/" + x.f.task.ID + "/agents", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}}
+	x.runner.spawn = func(e env, args []string) error {
+		x.attempts++
+		flags := map[string]string{}
+		for i := 0; i+1 < len(args); i += 2 {
+			flags[args[i]] = args[i+1]
+		}
+		if x.attempts == 1 {
+			data, err := os.ReadFile(flags["--work-context-file"])
+			if err != nil {
+				return err
+			}
+			u.first, u.context = flags, data
+			u.noSession[flags["--agent-id"]] = true
+			if land {
+				if err := u.landLate(t, "fixture"); err != nil {
+					t.Fatalf("first registration: %v", err)
+				}
+			}
+			return fmt.Errorf("register agent: %w", refused)
+		}
+		if err := x.register(e, args); err != nil {
+			return fmt.Errorf("register agent: %w", err)
+		}
+		x.registered[flags["--agent-id"]]++
+		return nil
+	}
+	x.runner.owned = func(_ context.Context, _ env, a api.Agent) error {
+		if u.noSession[a.ID] {
+			return errors.New("exact owned session missing")
+		}
+		return nil
+	}
+	return u
+}
+
+// landLate registers the first spawn's exact member on host, as its slow
+// registration write landing; it is left starting.
+func (u *uncertainFixture) landLate(t *testing.T, host string) error {
+	t.Helper()
+	f := u.first
+	rev, _ := strconv.ParseInt(f["--work-item-revision"], 10, 64)
+	order, _ := strconv.ParseInt(f["--work-order-message"], 10, 64)
+	_, err := u.f.c.AddAgent(context.Background(), f["--task"], api.AddAgentRequest{AgentID: f["--agent-id"], ExpectedRunID: f["--expected-run-id"], Name: f["--name"], Host: host, Session: f["--name"], Runtime: "codex", Cwd: f["--cwd"], WorkItem: &api.AgentWorkItemRequest{ItemTaskID: f["--task"], ItemID: f["--work-item"], ItemRevision: rev, WorkOrderMessage: api.MessageReference{TaskID: f["--task"], Seq: order}, ContextBundle: u.context}})
+	if err == nil {
+		u.registered[f["--agent-id"]]++
+	}
+	return err
+}
+
+func (u *uncertainFixture) reads() int {
+	return u.hub.hits("GET", "/v1/tasks/"+u.f.task.ID+"/agents/"+u.first["--agent-id"])
+}
+
+// wi_b78b46ff15e7d71d s1, s2: an uncertain member with no restore fault on
+// record, whose exact registration reads starting with no owned session and
+// no local trace, is closed by its exact run, read back closed, taken back
+// under a fresh identity and relaunched after the backoff. Before the fix
+// the entry failed under the never-respawn rule.
+func TestTeamRunnerUncertainStartingRegistrationWithoutSessionIsSettled(t *testing.T) {
+	u := newUncertainFixture(t, true)
+	if err := u.tick(t, 0); err == nil || !strings.Contains(err.Error(), "hub unreachable; the member stays uncertain") {
+		t.Fatalf("spawn fault: %v", err)
+	}
+	u.held(t, "after the spawn fault", "uncertain")
+	old := u.first["--agent-id"]
+	key := launchRetryKey(u.hub.c.Base, u.f.task.ID, u.q.ID)
+	if a, err := u.f.c.GetAgent(context.Background(), u.f.task.ID, old); err != nil || a.Status != api.AgentStarting || u.runner.retries.pendingRestore(key) != nil {
+		t.Fatalf("registration left by the spawn %+v %v", a, err)
+	}
+	if err := u.tick(t, launchRetryFirstDelay); err == nil || !strings.Contains(err.Error(), "closed before any session") || !strings.Contains(err.Error(), "registration is starting with no owned session") {
+		t.Fatalf("starting registration: %v", err)
+	}
+	member := u.held(t, "after the close", "unstarted")
+	if u.closes() != 1 || u.hub.count("unattempt") != 1 || member.Fields.AgentID == old {
+		t.Fatalf("closes=%d unattempts=%d member=%s old=%s", u.closes(), u.hub.count("unattempt"), member.Fields.AgentID, old)
+	}
+	if a, err := u.f.c.GetAgent(context.Background(), u.f.task.ID, old); err != nil || a.Status != api.AgentClosed || a.RunID != u.first["--expected-run-id"] {
+		t.Fatalf("old registration %+v %v", a, err)
+	}
+	if err := u.tick(t, launchRetryDelay(2)); err != nil {
+		t.Fatal(err)
+	}
+	u.running(t, old)
+}
+
+// wi_b78b46ff15e7d71d s3: a registration that reads back not found, with no
+// local trace, is read again after each backoff. One that lands inside the
+// bound starting with no session is settled as s2 settles it; one that lands
+// with its session is verified started. Neither is taken back as absent.
+func TestTeamRunnerUncertainRegistrationLandsInsideBound(t *testing.T) {
+	for _, session := range []bool{false, true} {
+		t.Run(fmt.Sprintf("session=%v", session), func(t *testing.T) {
+			u := newUncertainFixture(t, false)
+			if err := u.tick(t, 0); err == nil || !strings.Contains(err.Error(), "hub unreachable") {
+				t.Fatalf("spawn fault: %v", err)
+			}
+			old := u.first["--agent-id"]
+			if err := u.tick(t, launchRetryFirstDelay); err == nil || !strings.Contains(err.Error(), "has no registration yet") {
+				t.Fatalf("first not-found read: %v", err)
+			}
+			u.held(t, "after the first not-found read", "uncertain")
+			if u.hub.count("unattempt") != 0 || u.reads() != 1 {
+				t.Fatalf("not-found read took back: unattempts=%d reads=%d", u.hub.count("unattempt"), u.reads())
+			}
+			if session {
+				u.noSession[old] = false
+			}
+			if err := u.landLate(t, "fixture"); err != nil {
+				t.Fatal(err)
+			}
+			err := u.tick(t, launchRetryDelay(2))
+			if !session {
+				if err == nil || !strings.Contains(err.Error(), "closed before any session") {
+					t.Fatalf("late starting registration: %v", err)
+				}
+				member := u.held(t, "after the close", "unstarted")
+				if u.closes() != 1 || u.hub.count("unattempt") != 1 || member.Fields.AgentID == old {
+					t.Fatalf("closes=%d unattempts=%d member=%s", u.closes(), u.hub.count("unattempt"), member.Fields.AgentID)
+				}
+				if err := u.tick(t, launchRetryDelay(3)); err != nil {
+					t.Fatal(err)
+				}
+				u.running(t, old)
+				return
+			}
+			if err != nil {
+				t.Fatalf("late registration with its session: %v", err)
+			}
+			got, journal := u.entry(t)
+			if got.State != "running" || journal.Members[0].State != "started" || journal.Members[0].Fields.AgentID != old || u.closes() != 0 || u.hub.count("unattempt") != 0 || u.attempts != 1 {
+				t.Fatalf("started: state=%s members=%+v closes=%d unattempts=%d attempts=%d", got.State, journal.Members, u.closes(), u.hub.count("unattempt"), u.attempts)
+			}
+		})
+	}
+}
+
+// wi_b78b46ff15e7d71d s3: a registration not found on every read for the
+// whole bound, with no local trace, is taken back as before: the member
+// returns to unstarted with the same identity and is spawned again. Reads
+// inside the bound take nothing back.
+func TestTeamRunnerUncertainRegistrationAbsentForBoundIsTakenBack(t *testing.T) {
+	u := newUncertainFixture(t, false)
+	if err := u.tick(t, 0); err == nil || !strings.Contains(err.Error(), "hub unreachable") {
+		t.Fatalf("spawn fault: %v", err)
+	}
+	first := u.held(t, "after the spawn fault", "uncertain")
+	// Backoffs follow launchRetryDelay: the first read comes after
+	// launchRetryDelay(1), and each later read after the next delay. Reads
+	// whose time since the first not-found read is inside the bound take
+	// nothing back.
+	since := time.Duration(0)
+	for n := 1; n <= 3; n++ {
+		if n > 1 {
+			since += launchRetryDelay(n)
+		}
+		if since >= uncertainRegistrationGrace {
+			t.Fatalf("read %d is %v after the first, past the bound", n, since)
+		}
+		if err := u.tick(t, launchRetryDelay(n)); err == nil || !strings.Contains(err.Error(), "has no registration yet") {
+			t.Fatalf("read %d inside the bound: %v", n, err)
+		}
+		u.held(t, fmt.Sprintf("read %d inside the bound", n), "uncertain")
+		if u.hub.count("unattempt") != 0 || u.reads() != n {
+			t.Fatalf("read %d: unattempts=%d reads=%d", n, u.hub.count("unattempt"), u.reads())
+		}
+	}
+	reads := u.reads()
+	if since+launchRetryDelay(4) < uncertainRegistrationGrace {
+		t.Fatalf("the next read, %v after the first, is still inside the bound", since+launchRetryDelay(4))
+	}
+	if err := u.tick(t, launchRetryDelay(4)); err == nil || !strings.Contains(err.Error(), "returns to unstarted") {
+		t.Fatalf("read after the bound: %v", err)
+	}
+	back := u.held(t, "after the bound", "unstarted")
+	if u.hub.count("unattempt") != 1 || back.Fields.AgentID != first.Fields.AgentID || back.RunID != first.RunID || u.reads() != reads+1 || u.closes() != 0 {
+		t.Fatalf("take back: unattempts=%d member=%+v reads=%d closes=%d", u.hub.count("unattempt"), back, u.reads(), u.closes())
+	}
+	if u.runner.retries.pendingAbsent(launchRetryKey(u.hub.c.Base, u.f.task.ID, u.q.ID)) != nil {
+		t.Fatal("absent registration still remembered after the take back")
+	}
+	u.noSession[first.Fields.AgentID] = false
+	if err := u.tick(t, launchRetryMaxDelay); err != nil {
+		t.Fatal(err)
+	}
+	got, journal := u.entry(t)
+	if got.State != "running" || u.attempts != 2 || journal.Members[0].Fields.AgentID != first.Fields.AgentID || u.registered[first.Fields.AgentID] != 1 {
+		t.Fatalf("respawn: state=%s attempts=%d members=%+v registered=%v", got.State, u.attempts, journal.Members, u.registered)
+	}
+}
+
+// wi_b78b46ff15e7d71d s4: a registration still open in any other status, one
+// that differs from the frozen member, or a starting one with a local trace
+// or a trace check that cannot read, keeps the never-respawn failure: no
+// close and no take-back.
+func TestTeamRunnerUncertainRegistrationOtherwiseNeverRespawns(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		host  string
+		setup func(u *uncertainFixture, agent string)
+		want  string
+	}{
+		{name: "running", want: "has no exact registration; never respawn: exact owned session missing", setup: func(u *uncertainFixture, agent string) {
+			status := api.AgentRunning
+			if _, err := u.f.c.UpdateAgent(context.Background(), u.f.task.ID, agent, api.UpdateAgentRequest{Status: &status}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "differing host", host: "elsewhere", want: "exact agent registration differs from frozen member"},
+		{name: "tagged session", want: "local trace found: session", setup: func(u *uncertainFixture, agent string) {
+			u.sessions = []ownedSession{{Name: "correction-lead-0", Agent: agent}}
+		}},
+		{name: "relay state", want: "local trace found: relay state", setup: func(u *uncertainFixture, agent string) {
+			if err := os.WriteFile(filepath.Join(relayDir(), "hub-"+agent+".binding.json"), []byte("{}"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "session list error", want: "local trace check: list sessions", setup: func(u *uncertainFixture, _ string) {
+			u.sessionsErr = errors.New("tmux server unreadable")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newUncertainFixture(t, false)
+			if err := u.tick(t, 0); err == nil || !strings.Contains(err.Error(), "hub unreachable") {
+				t.Fatalf("spawn fault: %v", err)
+			}
+			agent := u.first["--agent-id"]
+			host := tc.host
+			if host == "" {
+				host = "fixture"
+			}
+			if err := u.landLate(t, host); err != nil {
+				t.Fatal(err)
+			}
+			if tc.setup != nil {
+				tc.setup(u, agent)
+			}
+			if err := u.tick(t, launchRetryFirstDelay); err == nil || !strings.Contains(err.Error(), "never respawn") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("open registration: %v", err)
+			}
+			got, journal := u.entry(t)
+			if got.State != "failed" || !strings.Contains(got.Failure, "never respawn") || u.hub.count("unattempt") != 0 || u.closes() != 0 || journal.Members[0].State != "uncertain" {
+				t.Fatalf("entry %s failure %q unattempts %d closes %d members %+v", got.State, got.Failure, u.hub.count("unattempt"), u.closes(), journal.Members)
+			}
+			_ = u.tick(t, launchRetryMaxDelay)
+			if u.attempts != 1 || u.closes() != 0 || u.hub.count("unattempt") != 0 {
+				t.Fatalf("respawned an uncertain member: %d attempts, %d closes", u.attempts, u.closes())
+			}
+		})
+	}
+}
+
+// wi_b78b46ff15e7d71d s2: from the launch loop, a close of the starting
+// registration that meets a hub transport fault is remembered and sent again
+// after the backoff; the entry never fails meanwhile.
+func TestTeamRunnerUncertainStartingCloseFaultRetries(t *testing.T) {
+	u := newUncertainFixture(t, true)
+	if err := u.tick(t, 0); err == nil || !strings.Contains(err.Error(), "hub unreachable") {
+		t.Fatalf("spawn fault: %v", err)
+	}
+	old := u.first["--agent-id"]
+	path := "/v1/tasks/" + u.f.task.ID + "/agents/" + old
+	fault := u.hub.unanswered(func(r *http.Request) bool { return r.Method == "DELETE" && r.URL.Path == path }, true)
+	err := u.tick(t, launchRetryFirstDelay)
+	if err == nil || !strings.Contains(err.Error(), "close starting registration") || strings.Contains(err.Error(), "never respawn") {
+		t.Fatalf("close fault: %v", err)
+	}
+	u.held(t, "after the close fault", "uncertain")
+	key := launchRetryKey(u.hub.c.Base, u.f.task.ID, u.q.ID)
+	if !u.hub.fired(fault) || u.hub.count("unattempt") != 0 || u.runner.retries.pendingRestore(key) == nil {
+		t.Fatalf("close fault was not remembered: fired=%v unattempts=%d", u.hub.fired(fault), u.hub.count("unattempt"))
+	}
+	if err := u.tick(t, launchRetryDelay(2)-time.Second); err != nil || u.hub.count("unattempt") != 0 {
+		t.Fatalf("tick inside the backoff: %v", err)
+	}
+	if err := u.tick(t, time.Second); err == nil || !strings.Contains(err.Error(), "closed before any session") {
+		t.Fatalf("close after the backoff: %v", err)
+	}
+	u.held(t, "after the retried close", "unstarted")
+	if u.closes() != 2 || u.hub.count("unattempt") != 1 || u.runner.retries.pendingRestore(key) != nil {
+		t.Fatalf("retried close: closes=%d unattempts=%d", u.closes(), u.hub.count("unattempt"))
+	}
+	if err := u.tick(t, launchRetryDelay(3)); err != nil {
+		t.Fatal(err)
+	}
+	u.running(t, old)
 }
 
 // q2: the real cmdSpawn, against a hub that drops its context read once,

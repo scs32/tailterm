@@ -1260,19 +1260,50 @@ longer fail the entry:
   never-respawn rule, with no close and no take-back. If the read-back, the
   close or the read-back after it meets a hub fault, the relay remembers the
   member in memory and reconciles it after the backoff; after a relay restart
-  that record is gone, so the member
-  stays `uncertain` and is never respawned. A spawn whose hub call got no
+  that record is gone, and the member is read back as an uncertain spawn
+  below. A spawn whose hub call got no
   answer, such as a registration refused in transport while the hub restarts
   or a lost registration response, leaves the member `uncertain` and backs off
   as above without failing the entry. After the backoff the runner reads the
-  member back. An exact registration with its owned session is started; one
-  without its session fails the entry. Read back as not found, the runner
-  checks this host for a tmux session tagged with the member's agent or run
-  and for relay state naming either. With neither, `unattempt` returns the
-  member to `unstarted` with the same identity and the launch backs off before
-  spawning it again; a trace, or a check that cannot read them, fails the entry
-  under the never-respawn rule. A context read the hub refused and every other
-  spawn error still fail the entry at once.
+  member back. An exact registration with its owned session is started. One
+  that reads `starting` with no owned session, as a registration whose slow
+  hub write landed after the spawn's call failed, is settled exactly as a
+  restore fault's `starting` registration above, through the same path
+  (`reconcileRestore`): checked for a local trace, closed by its exact agent
+  and run, read back `closed` and taken back with `unattempt` under a fresh
+  identity; a hub fault on the close or its read-back is remembered and tried
+  again after the backoff, and a refused close or a registration still open
+  after it fails the entry with that cause (wi_b78b46ff15e7d71d). Exactness is
+  the frozen agent, run, name, item, revision and order; the run closed is
+  always the member's recorded run, which the hub requires before an
+  `attempt` makes a member `uncertain`, and a member with no recorded run
+  matches no registration and so closes nothing. Any other open status, a
+  registration that differs, a local trace, or a trace check that cannot read
+  fails the entry under the never-respawn rule with no close and no take-back.
+  Read back as not found, the runner checks this host for a tmux session
+  tagged with the member's agent or run and for relay state naming either; a
+  trace, or a check that cannot read them, fails the entry under the
+  never-respawn rule. With neither, the member is not taken back at once: the
+  relay remembers, in memory, when it first read the member not found, and
+  reads it again after each backoff. A registration that appears within two
+  minutes of that first read is handled as above (started with its session,
+  or settled when `starting` without one). Only a read still not found two
+  minutes or more after the first takes the member back: `unattempt` returns
+  it to `unstarted` and the launch backs off before spawning it again. The
+  take-back happens on the first launch pass after the two minutes, so with
+  the backoff above it can come a little later. A relay restart forgets the
+  first read and the two minutes start again. Because the hub found no
+  registration, this take-back keeps the member's agent and run ID; only a
+  take-back of an exact registration already `closed` gives a fresh identity.
+  A registration that lands after the take-back meets one of three outcomes.
+  While the member is `unstarted`, the hub refuses it, because it admits a
+  queued member only while that exact member and run are `uncertain`. If it
+  commits before the take-back, the hub refuses the `unattempt` and the entry
+  fails under the never-respawn rule. If it lands after the next `attempt`,
+  or the hub admitted it between its plan check and the take-back, the
+  respawn's registration of the same agent and run replays that admission
+  and the respawn goes on as usual. A context read the hub refused and every
+  other spawn error still fail the entry at once.
 - **Lead claim.** A serial launch names its lead as the project orchestrator
   before the first spawn. When that write gets no response, the entry stays
   `launching` and backs off as above. The claim may have landed, so the next
@@ -2247,9 +2278,10 @@ notice is posted, and members already started are kept and not spawned again.
 N is the runner's own roster count, and its text always says 32 even on a hub
 with a lower cap; the hub's reasons use the enforced value. If the `unattempt`
 write itself is lost, the member stays `uncertain`. The next launch reads it
-back as not found and takes it back again when this host has no session or
-relay state for it (see "Team queue launch errors"); a trace fails the entry
-under the unchanged never-respawn rule.
+back as not found and, once it has read it not found for two minutes, takes
+it back again when this host has no session or relay state for it (see "Team
+queue launch errors"); a trace fails the entry under the unchanged
+never-respawn rule.
 
 A partly launched team that is held this way keeps its slot, handler lease
 and ownership until seats free. While the project has no seat for its next

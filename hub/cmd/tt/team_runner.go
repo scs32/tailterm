@@ -146,6 +146,10 @@ type launchRetryState struct {
 	// restore names the member whose spawn timed out in its context
 	// restore and whose registration this relay could not read back yet.
 	restore *restoreFault
+	// absent names the uncertain member whose registration first read back
+	// not found, with no local trace, and when; it is read again until
+	// uncertainRegistrationGrace has passed before it is taken back.
+	absent *absentRegistration
 }
 
 // restoreFault is a member spawn that registered and then failed to read its
@@ -156,6 +160,22 @@ type restoreFault struct {
 	run    string
 	cause  string
 }
+
+// absentRegistration is an uncertain member whose exact registration the
+// hub has not shown yet, and when this relay first read it back not found.
+type absentRegistration struct {
+	member int
+	agent  string
+	run    string
+	since  time.Time
+}
+
+// uncertainRegistrationGrace bounds how long an uncertain member's
+// registration may read back not found, with no local trace, before the
+// member is taken back: a slow hub write may still land inside it
+// (wi_b78b46ff15e7d71d). It is measured on the runner clock from the first
+// not-found read on this relay; a restarted relay starts it again.
+const uncertainRegistrationGrace = 2 * time.Minute
 
 var productionLaunchRetries = &launchRetryBook{}
 
@@ -188,6 +208,41 @@ func (b *launchRetryBook) pendingRestore(key string) *restoreFault {
 	defer b.mu.Unlock()
 	if state := b.entries[key]; state != nil {
 		return state.restore
+	}
+	return nil
+}
+
+// noteAbsent remembers, in relay memory only, when an uncertain member's
+// registration first read back not found; nil forgets it.
+func (b *launchRetryBook) noteAbsent(key string, absent *absentRegistration) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	state := b.entries[key]
+	if state == nil {
+		if absent == nil {
+			return
+		}
+		if b.entries == nil {
+			b.entries = map[string]*launchRetryState{}
+		}
+		state = &launchRetryState{}
+		b.entries[key] = state
+	}
+	state.absent = absent
+}
+
+// pendingAbsent is the remembered not-found registration, if any.
+func (b *launchRetryBook) pendingAbsent(key string) *absentRegistration {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if state := b.entries[key]; state != nil {
+		return state.absent
 	}
 	return nil
 }
@@ -1745,9 +1800,25 @@ func (r teamRunner) verifyMember(ctx context.Context, e env, c *api.Client, q ap
 		return a, errors.New("exact agent registration differs from frozen member")
 	}
 	if err := r.owned(ctx, e, a); err != nil {
-		return a, err
+		return a, &memberSessionError{err: err}
 	}
 	return a, nil
+}
+
+// memberSessionError is verifyMember's owned-session check refusing a
+// registration that matched the frozen member; its text is the check's own.
+type memberSessionError struct{ err error }
+
+func (e *memberSessionError) Error() string { return e.err.Error() }
+func (e *memberSessionError) Unwrap() error { return e.err }
+
+// exactMemberRegistration reports whether a is the frozen member's exact
+// registration: its agent ID, project, name, item, revision and order, and
+// the member's recorded run. A member with no recorded run matches nothing,
+// so no run is closed that cannot be tied to it; the hub records a run for
+// every member it lets an attempt make uncertain.
+func exactMemberRegistration(q api.TeamQueueEntry, m teamLaunchMember, a api.Agent) bool {
+	return m.RunID != "" && a.ID == m.Fields.AgentID && a.TaskID == q.TaskID && a.RunID == m.RunID && a.Name == m.Fields.Name && a.WorkItem != nil && a.WorkItem.ItemID == q.ItemID && a.WorkItem.ItemRevision == q.ItemRevision && a.WorkItem.WorkOrderMessage.Seq == q.OrderMessageSeq
 }
 
 // queueMemberSessions lists the host's tmux sessions for the uncertain-spawn
@@ -1792,6 +1863,12 @@ func uncertainMemberTrace(ctx context.Context, m teamLaunchMember) (string, erro
 // that is open otherwise, differs or cannot be read back without a relay
 // record keeps the never-respawn rule; a read or close that times out is
 // remembered and tried again after the backoff.
+//
+// It is the one settling path for both callers: the spawn's restore fault,
+// and the launch loop's uncertain member whose exact registration reads
+// starting with no owned session (wi_b78b46ff15e7d71d). Exactness is
+// exactMemberRegistration, and the run closed is always the member's
+// recorded run.
 func (r teamRunner) reconcileRestore(ctx context.Context, c *api.Client, q api.TeamQueueEntry, i int, m teamLaunchMember, cause error) error {
 	key := launchRetryKey(c.Base, q.TaskID, q.ID)
 	f := m.Fields
@@ -1799,9 +1876,7 @@ func (r teamRunner) reconcileRestore(ctx context.Context, c *api.Client, q api.T
 		r.retries.noteRestore(key, &restoreFault{member: i, agent: f.AgentID, run: m.RunID, cause: cause.Error()})
 		return fmt.Errorf("%v; %s %s: %w", cause, step, f.AgentID, err)
 	}
-	exact := func(a api.Agent) bool {
-		return a.ID == f.AgentID && a.TaskID == q.TaskID && a.RunID == m.RunID && a.Name == f.Name && a.WorkItem != nil && a.WorkItem.ItemID == q.ItemID && a.WorkItem.ItemRevision == q.ItemRevision && a.WorkItem.WorkOrderMessage.Seq == q.OrderMessageSeq
-	}
+	exact := func(a api.Agent) bool { return exactMemberRegistration(q, m, a) }
 	a, err := c.GetAgent(ctx, q.TaskID, f.AgentID)
 	if hubTransportFault(err) && r.retries != nil {
 		return remember("read back registration", err)
@@ -2017,7 +2092,8 @@ func (r teamRunner) launch(ctx context.Context, e env, c *api.Client, q api.Team
 			continue
 		}
 		if member.State == "uncertain" {
-			if fault := r.retries.pendingRestore(launchRetryKey(c.Base, q.TaskID, q.ID)); fault != nil && fault.member == i && fault.agent == member.Fields.AgentID && fault.run == member.RunID {
+			key := launchRetryKey(c.Base, q.TaskID, q.ID)
+			if fault := r.retries.pendingRestore(key); fault != nil && fault.member == i && fault.agent == member.Fields.AgentID && fault.run == member.RunID {
 				return r.reconcileRestore(ctx, c, q, i, *member, errors.New(fault.cause))
 			}
 			a, err := r.verifyMember(ctx, e, c, q, *member)
@@ -2027,12 +2103,42 @@ func (r teamRunner) launch(ctx context.Context, e env, c *api.Client, q api.Team
 				return fmt.Errorf("uncertain spawn %s: read back registration: %w", member.Fields.AgentID, err)
 			}
 			var response *api.HTTPError
-			if errors.As(err, &response) && response.Status == 404 {
+			notFound := errors.As(err, &response) && response.Status == 404
+			if !notFound {
+				r.retries.noteAbsent(key, nil)
+			}
+			var noSession *memberSessionError
+			if errors.As(err, &noSession) && a.Status == api.AgentStarting && exactMemberRegistration(q, *member, a) {
+				// The exact registration landed, as a slow hub write may
+				// after the spawn's own call failed, but no session owns it:
+				// it is settled as a restore fault is (wi_b78b46ff15e7d71d).
+				// reconcileRestore reads it again and closes the exact run
+				// only with no local trace of the member.
+				return r.reconcileRestore(ctx, c, q, i, *member, fmt.Errorf("uncertain spawn %s: registration is starting with no owned session: %v", member.Fields.AgentID, err))
+			}
+			if notFound {
 				// No registration: a spawn the hub refused, as during a hub
-				// restart, may have left nothing behind. With no session and
-				// no relay state for the member, it returns to unstarted and
-				// is spawned again with the same identity after the backoff.
+				// restart, may have left nothing behind, or its registration
+				// is a slow write still to land. With no session and no
+				// relay state for the member, it is read again after each
+				// backoff until uncertainRegistrationGrace has passed since
+				// the first not-found read; then it returns to unstarted
+				// and is spawned again with the same identity after the
+				// backoff.
 				trace, traceErr := uncertainMemberTrace(ctx, *member)
+				if traceErr == nil && trace == "" && r.retries != nil {
+					now := r.clock()
+					absent := r.retries.pendingAbsent(key)
+					if absent == nil || absent.member != i || absent.agent != member.Fields.AgentID || absent.run != member.RunID {
+						absent = &absentRegistration{member: i, agent: member.Fields.AgentID, run: member.RunID, since: now}
+						r.retries.noteAbsent(key, absent)
+					}
+					if wait := uncertainRegistrationGrace - now.Sub(absent.since); wait > 0 {
+						// %v: the 404 must not count as a permanent refusal.
+						return fmt.Errorf("uncertain spawn %s has no registration yet; it is read again after the backoff and taken back once not found for %v (read back: %v)", member.Fields.AgentID, uncertainRegistrationGrace, err)
+					}
+					r.retries.noteAbsent(key, nil)
+				}
 				if traceErr == nil && trace == "" {
 					revision := q.Revision
 					if _, err := c.TeamQueueAction(ctx, q.TaskID, api.TeamQueueRequest{RequestID: fmt.Sprintf("queue-unattempt-%s-%d-%d", q.ID, i, q.Revision), Operation: "unattempt", EntryID: q.ID, ExpectedRevision: q.Revision, MemberIndex: i}); err != nil {
