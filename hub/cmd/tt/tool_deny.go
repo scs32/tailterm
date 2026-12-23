@@ -4,17 +4,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// The would-deny report (feature wi_23ca1183c7d59c79) is report-only. On
-// PreToolUse the tool-call ledger classifies a Bash command against four
-// protected-operation rules and appends one would_deny row per matched rule.
-// It blocks nothing and prints nothing, and any failure in the check writes
-// nothing extra. It only reads the command text: no process is started, no
-// file is read and the hub is never asked. Besides the text it knows only
+// The would-deny report (feature wi_23ca1183c7d59c79). On PreToolUse the
+// tool-call ledger classifies a Bash command against four protected-operation
+// rules and appends one would_deny row per matched rule. Three rules only
+// report. host-pkill refuses the call (owner decision 59026 option (a),
+// wi_029d1d82821b8513): tool_ledger.go writes the reason on stderr and exits
+// 2. Any failure in the check refuses nothing and writes nothing extra. It
+// only reads the command text: no process is started, no file is read and
+// the hub is never asked. Besides the text it knows only
 // the caller's own user, read once when tt starts, so that a pkill scoped
 // to that user is not taken as narrowed. See docs/claude-wake.md.
 //
@@ -241,6 +244,7 @@ func (c *toolDenyScan) shell(text string, depth int) {
 	var pgreps map[int]*toolDenySum
 	for i, words := range p.cmds {
 		in := p.stdin[i]
+		in.pgrepSub = p.pgreps[i]
 		if in.from > 0 {
 			in.pgrep = pgreps[in.from-1]
 		}
@@ -276,7 +280,9 @@ func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *too
 			// pgrep -f PATTERN | xargs kill signals all that pgrep lists.
 			c.add(toolDenyHostPkill, "pgrep", *in.pgrep)
 		}
-		if name != "kill" {
+		if name == "kill" {
+			c.kill(args, in.pgrepSub)
+		} else {
 			c.pkill(name, args)
 		}
 		c.deployer(name, name, "", 0, args)
@@ -407,6 +413,71 @@ func toolDenyKillallSignal(args []string, i int) (sig string, at int, ok bool) {
 	}
 	sig, ok = toolDenySignal(value)
 	return sig, at, ok
+}
+
+// kill fires host-pkill for a kill that reaches every process the caller
+// may signal (owner decision 59026 option (a), wi_029d1d82821b8513):
+//   - one whose operand is the target -1, read after kill's signal word (the
+//     first argument when it is -SIGNAL, -NUMBER, or -s or -n with its value)
+//     and one "--". So kill -9 -1, kill -TERM -1, kill -- -1 and kill -1 -1
+//     fire, and kill -1 12345, a HUP to one PID, does not;
+//   - one a word of which holds a $( ) or backtick substitution running
+//     pgrep (sub), whatever options the pgrep has: kill $(pgrep -f node) and
+//     kill "$(pgrep -P $$ sleep)" both fire. A PID from $! or a recorded PID
+//     is the safe form.
+//
+// The summary holds fixed words only: kill, its signal when it is a known
+// one, -1 or $(pgrep), and a count of the rest.
+func (c *toolDenyScan) kill(args []string, sub bool) {
+	sum := toolDenySum{}
+	sum.add("kill")
+	i := 0
+	if len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && args[0] != "--" {
+		word := args[0][1:]
+		if args[0] == "-s" || args[0] == "-n" {
+			word = ""
+			if i++; i < len(args) {
+				word = args[i]
+			}
+		}
+		if sig, ok := toolDenySignal(word); ok {
+			sum.add("-" + sig)
+		} else {
+			sum.omitted++
+		}
+		i++
+	}
+	if i < len(args) && args[i] == "--" {
+		i++
+	}
+	all := false
+	for _, a := range args[min(i, len(args)):] {
+		all = all || len(a) > 1 && a[0] == '-' && toolDenyDigits(a[1:]) && strings.TrimLeft(a[1:], "0") == "1"
+	}
+	switch {
+	case all:
+		sum.add("-1")
+		sum.omitted += len(args) - min(i, len(args)) - 1
+		c.add(toolDenyHostPkill, "kill", sum)
+	case sub:
+		sum = toolDenySum{}
+		sum.add("kill")
+		sum.add("$(pgrep)")
+		sum.omitted += len(args)
+		c.add(toolDenyHostPkill, "pgrep", sum)
+	}
+}
+
+// toolDenyRefuses reports whether a set of would-deny matches is refused:
+// only host-pkill is (owner decision 59026 option (a)). The other rules stay
+// report-only.
+func toolDenyRefuses(matches []toolDenyMatch) bool {
+	for _, m := range matches {
+		if m.rule == toolDenyHostPkill {
+			return true
+		}
+	}
+	return false
 }
 
 // The options of macOS pkill and pgrep that take a value, attached or as
@@ -975,11 +1046,14 @@ func toolDenySkipOptions(words []string, valued string) []string {
 // for the command it feeds and is otherwise skipped. A substitution is kept,
 // as written, in the word that holds it and its commands are listed too.
 type toolDenyParser struct {
-	s       string
-	cmds    [][]string
-	stdin   map[int]toolDenyStdin // by index in cmds, for the commands that are fed
-	scanned int                   // bytes read looking for the end of an arithmetic
-	failed  bool                  // substitutions nested too deep to follow
+	s     string
+	cmds  [][]string
+	stdin map[int]toolDenyStdin // by index in cmds, for the commands that are fed
+	// By index in cmds, the commands one of whose words holds a substitution
+	// that runs pgrep, however deep (wi_029d1d82821b8513).
+	pgreps  map[int]bool
+	scanned int  // bytes read looking for the end of an arithmetic
+	failed  bool // substitutions nested too deep to follow
 }
 
 // toolDenyStdin is what a simple command's standard input is known to be.
@@ -990,6 +1064,9 @@ type toolDenyStdin struct {
 	// Set by the scan, not the parser: the summary of a pgrep that pipes
 	// into it and that no option narrows.
 	pgrep *toolDenySum
+	// Not about standard input: one of its words holds a substitution that
+	// runs pgrep, from the parser's pgreps.
+	pgrepSub bool
 }
 
 // toolDenySpecial marks the bytes that can end a run of plain word text.
@@ -1044,6 +1121,7 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 		caseWait int  // words still to come before the "in" of a case
 		pattern  bool // inside a case pattern list, up to its ")"
 		cond     bool // inside [[ ]]
+		pgrepSub bool // a substitution in the command's words runs pgrep
 		// Every word of the command so far is a keyword, so the next starts
 		// a command. Kept as words grows, never found by reading them again.
 		leads = true
@@ -1108,12 +1186,29 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 					heredocs[i].cmd = len(p.cmds)
 				}
 			}
+			if pgrepSub {
+				if p.pgreps == nil {
+					p.pgreps = map[int]bool{}
+				}
+				p.pgreps[len(p.cmds)] = true
+			}
 			p.cmds = append(p.cmds, words)
 			words, leads = nil, true
 			piped = false
 		}
 		docsFrom = len(heredocs)
-		fed = false
+		fed, pgrepSub = false, false
+	}
+	// expanded notes a substitution read since the command count was from
+	// that runs pgrep. The commands it lists come after from, its own and
+	// those nested in it, so each is looked at once per level it is in.
+	expanded := func(from int) {
+		for _, cmd := range p.cmds[from:] {
+			if words := toolDenyCommandWords(cmd); len(words) > 0 && toolDenyBase(words[0]) == "pgrep" {
+				pgrepSub = true
+				return
+			}
+		}
 	}
 	for pos < len(s) {
 		c := s[pos]
@@ -1249,10 +1344,14 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 			inWord = true
 			pos += end + 2
 		case c == '"':
+			from := len(p.cmds)
 			pos = p.quoted(pos+1, &word, nest)
+			expanded(from)
 			inWord = true
 		case c == '$' || c == '`':
+			from := len(p.cmds)
 			pos = p.expansion(pos, &word, nest, false)
+			expanded(from)
 			inWord = true
 		default:
 			end := pos + 1
@@ -1456,8 +1555,12 @@ func (p *toolDenyParser) heredocs(pos int, heredocs []toolDenyHeredoc) int {
 
 // wouldDeny appends one would_deny row for each rule a Bash command
 // matches, and one would_report row for each handler-gate rule it matches,
-// in one write. It has no result: a command it cannot read or classify, a panic
-// or a deadline that has passed leaves the ledger as it was.
+// in one write. When host-pkill is among the matches and the call can be
+// refused, it removes the call's pending entry, publishes the refusal for
+// the handler and marks that row denied. A command it cannot read or
+// classify, a panic or a deadline that has passed leaves the ledger as it
+// was and refuses nothing. The Codex hook (denyOnly) writes rows only for a
+// refused call.
 func (l toolLedger) wouldDeny(row toolLedgerRow, tool string, input json.RawMessage) {
 	defer func() { _ = recover() }()
 	// JSON writes one command byte as at most six, so a larger input cannot
@@ -1473,7 +1576,8 @@ func (l toolLedger) wouldDeny(row toolLedgerRow, tool string, input json.RawMess
 		return
 	}
 	matches, gates := toolGateClassify(in.Command, l.hub, l.gate)
-	if len(matches)+len(gates) == 0 {
+	refuse := l.refusal != nil && toolDenyRefuses(matches)
+	if len(matches)+len(gates) == 0 || l.denyOnly && !refuse {
 		return
 	}
 	exact := toolRedactExact(l.token)
@@ -1482,11 +1586,24 @@ func (l toolLedger) wouldDeny(row toolLedgerRow, tool string, input json.RawMess
 	for _, m := range matches {
 		row.Outcome, row.DenyRule, row.DenyKind = "would_deny", m.rule, m.kind
 		row.DenySummary = toolDenySummary(m.parts, exact, l.started.Add(l.redactBudget))
+		row.Denied = refuse && m.rule == toolDenyHostPkill
 		rows = append(rows, row)
 	}
 	rows = append(rows, l.gateRows(call, gates, exact)...)
 	if time.Since(l.started) >= l.deadline {
 		return // the handler has already returned; write nothing late
+	}
+	if refuse {
+		// The pending entry goes first, so a refused call never leaves one
+		// that a later pre would evict as unknown. Should the handler have
+		// stopped waiting meanwhile, the call runs without its pending
+		// entry, and its post row has no measured duration.
+		if l.pending != "" {
+			_ = l.remove(filepath.Join(l.pendingDir(), l.pending))
+		}
+		if !l.refusal.CompareAndSwap(toolRefusalOpen, toolRefusalRefused) {
+			return // the handler has already allowed the call; write nothing late
+		}
 	}
 	l.append(rows...)
 }

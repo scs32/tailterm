@@ -31,7 +31,7 @@ Each run works through seven steps and prints one line per step with its state.
 | --- | --- |
 | `binary` | Installs `--from PATH` (default: the running executable) as `~/.local/bin/tt`. |
 | `hub-config` | With `--hub URL`, writes `~/.config/tailterm/hub.json` when there is none. |
-| `codex-hooks` | Merges the Tailterm UserPromptSubmit and Stop hooks into `~/.codex/hooks.json` (or `$CODEX_HOME`). |
+| `codex-hooks` | Merges the Tailterm UserPromptSubmit, Stop and PreToolUse hooks into `~/.codex/hooks.json` (or `$CODEX_HOME`). PreToolUse runs `tt hook tool-deny`, the host kill refusal ([claude-wake.md](claude-wake.md), "Host kill refusal"). |
 | `claude-hooks` | Merges the four Tailterm hooks into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`). |
 | `claude-usage` | Installs the [Claude usage capture](#claude-usage-capture) status line and its command. |
 | `relay-service` | Installs the inbox relay as a launchd service and starts or restarts it. |
@@ -88,9 +88,12 @@ Hooks are merged, never replaced. Every other key, event, group and hook in the
 file is kept, and the file keeps its mode. Before Tailterm first changes a file
 it keeps one copy beside it as `<file>.before-tailterm`.
 
-For each event it manages (Codex `UserPromptSubmit` and `Stop`; Claude Code
-`SessionStart`, `UserPromptSubmit`, `Stop` and `Notification`) the run ends
-with exactly one Tailterm entry that names the installed `tt` by absolute path:
+For each event it manages (Codex `UserPromptSubmit`, `Stop` and `PreToolUse`;
+Claude Code `SessionStart`, `UserPromptSubmit`, `Stop` and `Notification`) the
+run ends with exactly one Tailterm entry that names the installed `tt` by
+absolute path. Codex's `PreToolUse` entry runs `tt hook tool-deny` with
+`"timeout": 5`, in seconds as Codex reads it; the user's own `PreToolUse`
+groups stay beside it:
 
 - An existing Tailterm entry with another path (a bare `tt`, an old location) is
   rewritten in place; only its command changes.
@@ -269,6 +272,14 @@ the UserPromptSubmit hook (`tt hook prompt`), so its Codex agents show
 `running` during a woken turn; until then `tt host setup --check` reports
 `codex-hooks` outdated. The relay's report of a woken done agent
 ([provider-blocked.md](provider-blocked.md)) still applies.
+
+The host kill refusal (feature `wi_029d1d82821b8513`) adds Codex's
+`PreToolUse` hook, `tt hook tool-deny`. A host set up before it reports
+`codex-hooks` outdated until `tt host setup` (or `tt hooks codex --install`)
+runs again. Codex reads `hooks.json` when a session starts, so a running Codex
+agent gets the hook only when it is relaunched after that run. Claude sessions
+pick up the refusal with the new `tt` at their next tool call, since their
+`PreToolUse` entry already runs `tt hook tool`.
 
 ## Testing against fakes
 

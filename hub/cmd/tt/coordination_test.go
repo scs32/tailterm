@@ -1399,3 +1399,35 @@ func TestOwnerHelperBriefingPrintsRoleTemplate(t *testing.T) {
 		t.Fatalf("checked %d other roles; another role loaded the owner-helper template (%d loads)", others, calls.Load())
 	}
 }
+
+// b3 (wi_029d1d82821b8513): the host kill rule is one line of the briefing
+// tt gives every launched agent, so each role sees it once, and no template
+// changes: the handler and steward template digests equal their values at
+// tasks-hub 952af756, computed there before this change.
+func TestBriefingCarriesTheHostKillRuleOnce(t *testing.T) {
+	const want = "Never run pkill, killall, kill -1 or a kill by pattern; stop only your own PIDs."
+	if taskBriefingKillRule != want {
+		t.Fatalf("rule = %q", taskBriefingKillRule)
+	}
+	task := api.Task{Name: "Project", Orchestrator: "lead"}
+	roster := []api.Agent{{Name: "lead", Status: api.AgentRunning}, {Name: "handler", Role: api.AgentRoleDatabaseHandler, Status: api.AgentRunning}, {Name: "handler-aux", Role: api.AgentRoleDatabaseHandler, Status: api.AgentRunning}, {Name: "backlog-steward", Role: api.AgentRoleBacklogSteward, Status: api.AgentRunning}}
+	steward := stewardBriefing{Active: "backlog-steward"}
+	for name, briefing := range map[string]string{
+		"worker":            agentTaskBriefingWithSteward(task, "worker", "", "", roster, 0, false, steward),
+		"orchestrator":      agentTaskBriefingWithSteward(task, "lead", "", "", roster, 0, false, steward),
+		"primary handler":   agentTaskBriefingWithSteward(task, "handler", api.AgentRoleDatabaseHandler, "", roster, 0, false, steward),
+		"successor handler": agentTaskBriefingWithSteward(task, "handler", api.AgentRoleDatabaseHandler, "", roster, 0, true, steward),
+		"auxiliary handler": agentTaskBriefingWithSteward(task, "handler-aux", api.AgentRoleDatabaseHandler, "", roster, 0, false, steward),
+		"backlog steward":   agentTaskBriefingWithSteward(task, "backlog-steward", api.AgentRoleBacklogSteward, "", roster, 0, false, steward),
+	} {
+		if n := strings.Count(briefing, want); n != 1 {
+			t.Errorf("%s briefing states the host kill rule %d times, want once", name, n)
+		}
+	}
+	if got := handlerTemplateDigest("handler assignment"); got != "6c94ae0a952862df01217568a3671d19f7ac0d0cc89d20dac21d098a7e691694" {
+		t.Errorf("handlerTemplateDigest changed: %s", got)
+	}
+	if got := stewardTemplateDigest("m", "r", "p"); got != "345a69e292ee341e6dcacfb7215a78cdbd0d34d7ce9391f11b23e856b5aa7177" {
+		t.Errorf("stewardTemplateDigest changed: %s", got)
+	}
+}

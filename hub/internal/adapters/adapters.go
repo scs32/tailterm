@@ -85,10 +85,11 @@ const ToolHookTimeoutSeconds = 5
 const HandoffHookTimeoutSeconds = 5
 
 // HookTimeoutSeconds is the timeout a tt hook's settings entry carries, or
-// zero for an entry written without one.
+// zero for an entry written without one. Codex reads it in seconds too, so
+// tt hook tool-deny, its PreToolUse hook, gets the tool hook's.
 func HookTimeoutSeconds(name string) int {
 	switch name {
-	case "tool":
+	case "tool", "tool-deny":
 		return ToolHookTimeoutSeconds
 	case "handoff":
 		return HandoffHookTimeoutSeconds
@@ -131,9 +132,9 @@ func ClaudeHooks(tt string) string {
 }
 
 // CodexConfig returns the ~/.codex/config.toml lines wiring Codex notify,
-// and the hooks.json that marks a woken Tailterm agent's turn running and
+// and the hooks.json that marks a woken Tailterm agent's turn running,
 // blocks its turn from ending while it holds unacknowledged work (broker
-// phase 3.1).
+// phase 3.1) and refuses a host-wide kill (wi_029d1d82821b8513).
 func CodexConfig(tt string) string {
 	return fmt.Sprintf("# Add to ~/.codex/config.toml\nnotify = [%q, \"hook\", \"codex\"]\n\n# ~/.codex/hooks.json (install with: tt hooks codex --install)\n%s", tt, CodexHooksJSON(tt))
 }
@@ -154,6 +155,14 @@ func CodexPromptHook(tt string) map[string]any {
 	return codexHook(tt, "prompt")
 }
 
+// CodexPreToolUseHook is the PreToolUse hook entry Tailterm adds to Codex's
+// hooks.json. It has no matcher, so every tool call is seen, and runs tt
+// hook tool-deny, which refuses a command matching host-pkill with exit 2
+// and a reason on stderr. Outside a Tailterm agent session it does nothing.
+func CodexPreToolUseHook(tt string) map[string]any {
+	return map[string]any{"hooks": []any{HookEntry(tt, "tool-deny")}}
+}
+
 func codexHook(tt, name string) map[string]any {
 	return map[string]any{"hooks": []any{map[string]any{"type": "command", "command": HookCommand(tt, name)}}}
 }
@@ -162,6 +171,7 @@ func CodexHooksJSON(tt string) string {
 	b, _ := json.MarshalIndent(map[string]any{"hooks": map[string]any{
 		"UserPromptSubmit": []any{CodexPromptHook(tt)},
 		"Stop":             []any{CodexStopHook(tt)},
+		"PreToolUse":       []any{CodexPreToolUseHook(tt)},
 	}}, "", "  ")
 	return string(b) + "\n"
 }

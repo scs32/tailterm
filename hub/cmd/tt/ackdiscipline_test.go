@@ -32,7 +32,8 @@ func TestCodexStopHookInstall(t *testing.T) {
 	var doc struct {
 		Hooks map[string][]json.RawMessage `json:"hooks"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Hooks["Stop"]) != 1 || len(doc.Hooks["PreToolUse"]) != 1 || !strings.Contains(string(raw), "/usr/local/bin/tt hook stop") {
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Hooks["Stop"]) != 1 || len(doc.Hooks["PreToolUse"]) != 2 || !strings.Contains(string(raw), "/usr/local/bin/tt hook stop") ||
+		strings.Count(string(raw), "/usr/local/bin/tt hook tool-deny") != 1 || !strings.Contains(string(raw), "other-tool check") {
 		t.Fatalf("hooks.json after two installs = %s (%v)", raw, err)
 	}
 	if got := codexHookCommand("codex '-m' 'gpt-6-sol'", "codex", "codex"); !strings.HasSuffix(got, "'--dangerously-bypass-hook-trust'") {

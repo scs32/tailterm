@@ -615,6 +615,8 @@ func TestHostSetupHookStaleEntries(t *testing.T) {
 		map[string]any{"matcher": "x", "hooks": []any{map[string]any{"type": "command", "command": "matcher-sibling"}}},
 	}, "UserPromptSubmit": []any{
 		map[string]any{"hooks": []any{map[string]any{"type": "command", "command": adapters.HookCommand(s.p.install, "prompt")}}},
+	}, "PreToolUse": []any{
+		map[string]any{"hooks": []any{map[string]any{"type": "command", "command": adapters.HookCommand(s.p.install, "tool-deny"), "timeout": json.Number("5")}}},
 	}}}
 	if got := decodeJSONFile(t, s.p.codexHooks); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Codex hooks after stale entries:\n got %v\nwant %v", got, want)
@@ -1780,8 +1782,43 @@ func TestHostSetupCodexPromptHook(t *testing.T) {
 		for _, ev := range []hookEvent{{"UserPromptSubmit", "prompt"}, {"Stop", "stop"}} {
 			want[ev.event] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": adapters.HookCommand(s.p.install, ev.name)}}}}
 		}
+		// The host kill refusal (wi_029d1d82821b8513): PreToolUse runs tt
+		// hook tool-deny, with the tool hook's timeout in seconds.
+		want["PreToolUse"] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": adapters.HookCommand(s.p.install, "tool-deny"), "timeout": json.Number("5")}}}}
 		if !reflect.DeepEqual(hooks, want) {
 			t.Fatalf("fresh Codex hooks:\n got %v\nwant %v", hooks, want)
+		}
+	})
+	t.Run("prompt and stop only", func(t *testing.T) {
+		// A host set up before the refusal is outdated until host setup runs
+		// again, which adds PreToolUse once and keeps a foreign group there.
+		s := newHostSandbox(t, "home")
+		s.holdRelayLock()
+		v1 := s.artifact("tt-v1")
+		s.mustRun("--from", v1)
+		old := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"` + adapters.HookCommand(s.p.install, "prompt") + `"}]}],"Stop":[{"hooks":[{"type":"command","command":"` + adapters.HookCommand(s.p.install, "stop") + `"}]}],"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"other-tool check"}]}]}}`
+		s.write(s.p.codexHooks, old, 0o600)
+		wantUser := withoutTTHooks(decodeJSONFile(t, s.p.codexHooks), codexHookEvents)
+		if out, code := s.run("--check", "--from", v1); code != 1 || !strings.Contains(out, "outdated   codex-hooks") {
+			t.Fatalf("--check on a pre-refusal Codex hooks.json exited %d:\n%s", code, out)
+		}
+		if out := s.mustRun("--from", v1); !strings.Contains(out, "updated    codex-hooks") {
+			t.Fatalf("the tool-deny hook was not reported as added:\n%s", out)
+		}
+		s.requireCanonicalHooks()
+		if got := withoutTTHooks(decodeJSONFile(t, s.p.codexHooks), codexHookEvents); !reflect.DeepEqual(got, wantUser) {
+			t.Fatalf("adding the tool-deny hook changed user content:\n got %v\nwant %v", got, wantUser)
+		}
+		pre := decodeJSONFile(t, s.p.codexHooks)["hooks"].(map[string]any)["PreToolUse"].([]any)
+		if len(pre) != 2 || !strings.Contains(fmt.Sprint(pre[0]), "other-tool check") {
+			t.Fatalf("PreToolUse groups = %v; want the foreign group, then tt's", pre)
+		}
+		before := s.tree()
+		if out := s.mustRun("--from", v1); !strings.Contains(out, "current    codex-hooks") {
+			t.Fatalf("a second run did not report the Codex hooks current:\n%s", out)
+		}
+		if after := s.tree(); !reflect.DeepEqual(before, after) {
+			t.Fatalf("a second run changed files:\nbefore %v\nafter  %v", before, after)
 		}
 	})
 	t.Run("stop only", func(t *testing.T) {

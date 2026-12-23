@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -41,6 +42,36 @@ func wouldDenyRows(rows []map[string]any) []map[string]any {
 		}
 	}
 	return out
+}
+
+// toolHookRefused runs a PreToolUse that the host kill refusal must refuse:
+// exit 2, the reason on stderr and nothing on stdout.
+func toolHookRefused(t *testing.T, e env, fields map[string]any) {
+	t.Helper()
+	r := runToolHook(t, e, "tool", toolPayload("PreToolUse", fields), nil)
+	if r.err != nil || r.exit != 2 || r.stdout != "" {
+		t.Fatalf("PreToolUse hook = %v, exit %d, stdout %q; want nil, exit 2 and no stdout", r.err, r.exit, r.stdout)
+	}
+	requireToolDenyReason(t, r.stderr)
+}
+
+// requireQuietOrRefused checks a hook run whose timing is the subject. A
+// run that is not refused must be silent with no exit. One whose command
+// matches host-pkill (refuse) may be refused, with exit 2, the reason and
+// no stdout, or allowed silently, when the check missed the deadline on a
+// stalled host.
+func requireQuietOrRefused(t *testing.T, r toolHookRun, refuse bool) {
+	t.Helper()
+	if r.err != nil {
+		t.Fatalf("hook = %v", r.err)
+	}
+	if refuse && r.exit == 2 && r.stdout == "" {
+		requireToolDenyReason(t, r.stderr)
+		return
+	}
+	if r.exit != -1 || r.out != "" {
+		t.Fatalf("hook exit %d, output %q; want no exit and no output", r.exit, r.out)
+	}
 }
 
 func denyRuleNames(matches []toolDenyMatch) string {
@@ -452,7 +483,7 @@ func TestToolDenyRow(t *testing.T) {
 	setToolLedger(t, &toolLedgerDeadline, 30*time.Second)   // the row's fields are the subject here, not timing: a hook that reaches its deadline on a loaded host writes no row
 	setToolLedger(t, &toolRedactScanBudget, 30*time.Second) // nor is the scan budget: a hook that passes it writes its rows with no summary
 	before := time.Now().UTC().Add(-time.Second)
-	toolHook(t, e, "PreToolUse", bashPre("u1", "pkill node"))
+	toolHookRefused(t, e, bashPre("u1", "pkill node")) // host-pkill refuses the call (wi_029d1d82821b8513)
 	rows := toolLedgerRows(t, root, e.agent)
 	if len(rows) != 1 {
 		t.Fatalf("rows after a matching pre = %v; want one", rows)
@@ -461,7 +492,7 @@ func TestToolDenyRow(t *testing.T) {
 	want := map[string]any{
 		"v": float64(1), "task": e.task, "agent": e.agent, "run": e.runID, "session": "s1", "tool": "Bash", "toolUseId": "u1",
 		"argsDigest": toolArgsDigest(json.RawMessage(`{"command":"pkill node"}`)),
-		"outcome":    "would_deny", "denyRule": "host-pkill", "denyKind": "pkill", "denySummary": "pkill (+1 args)",
+		"outcome":    "would_deny", "denyRule": "host-pkill", "denyKind": "pkill", "denySummary": "pkill (+1 args)", "denied": true,
 	}
 	for k, v := range want {
 		if row[k] != v {
@@ -475,24 +506,36 @@ func TestToolDenyRow(t *testing.T) {
 	if err != nil || at.Before(before) || at.After(time.Now().Add(time.Second)) {
 		t.Errorf("time = %v (%v); want now", row["time"], err)
 	}
-	if pending := toolPendingFiles(t, root, e.agent); len(pending) != 1 {
-		t.Fatalf("pending files = %d; want the call's one", len(pending))
+	if pending := toolPendingFiles(t, root, e.agent); len(pending) != 0 {
+		t.Fatalf("pending files = %d; want none: a refused call keeps no pending entry", len(pending))
 	}
-	// The call then finishes as any other call does.
+	// A post for it, should one come, is an ordinary row with no start to measure.
 	post := bashPre("u1", "pkill node")
 	toolHook(t, e, "PostToolUse", post)
 	rows = toolLedgerRows(t, root, e.agent)
-	if len(rows) != 2 || rows[1]["outcome"] != "ok" || rows[1]["denyRule"] != nil || rows[1]["denySummary"] != nil || rows[1]["durationSource"] != "measured" {
+	if len(rows) != 2 || rows[1]["outcome"] != "ok" || rows[1]["denyRule"] != nil || rows[1]["denySummary"] != nil || rows[1]["durationSource"] != nil {
 		t.Fatalf("rows after the post = %v", rows)
+	}
+
+	// A report-only match keeps its pending entry, and the call then
+	// finishes as any other call does.
+	toolHook(t, e, "PreToolUse", bashPre("u1b", "npm run deploy:static"))
+	if pending := toolPendingFiles(t, root, e.agent); len(pending) != 1 {
+		t.Fatalf("pending files = %d; want the call's one", len(pending))
+	}
+	toolHook(t, e, "PostToolUse", bashPre("u1b", "npm run deploy:static"))
+	rows = toolLedgerRows(t, root, e.agent)
+	if len(rows) != 4 || rows[2]["denyRule"] != toolDenyOldSite || rows[2]["denied"] != nil || rows[3]["outcome"] != "ok" || rows[3]["durationSource"] != "measured" {
+		t.Fatalf("rows after the report-only call = %v", rows[2:])
 	}
 	if pending := toolPendingFiles(t, root, e.agent); len(pending) != 0 {
 		t.Fatalf("pending files after the post = %d", len(pending))
 	}
 
 	// One row per rule, in rule order.
-	toolHook(t, e, "PreToolUse", bashPre("u2", "pkill -f tt-deployer; npm run deploy:static; ssh truenas tailscale status"))
+	toolHookRefused(t, e, bashPre("u2", "pkill -f tt-deployer; npm run deploy:static; ssh truenas tailscale status"))
 	var got []string
-	for _, row := range wouldDenyRows(toolLedgerRows(t, root, e.agent))[1:] {
+	for _, row := range wouldDenyRows(toolLedgerRows(t, root, e.agent))[2:] {
 		if row["toolUseId"] != "u2" || row["agent"] != e.agent {
 			t.Fatalf("row = %v", row)
 		}
@@ -592,7 +635,11 @@ func TestToolDenySummary(t *testing.T) {
 	}
 	for i, c := range cases {
 		id := fmt.Sprintf("u%d", i)
-		toolHook(t, e, "PreToolUse", bashPre(id, c.command))
+		if len(c.want) > 0 && strings.HasPrefix(c.want[0], toolDenyHostPkill+":") {
+			toolHookRefused(t, e, bashPre(id, c.command))
+		} else {
+			toolHook(t, e, "PreToolUse", bashPre(id, c.command))
+		}
 		var got []string
 		for _, row := range wouldDenyRows(toolLedgerRows(t, root, e.agent)) {
 			if row["toolUseId"] == id {
@@ -678,7 +725,7 @@ func TestToolDenyFailsOpen(t *testing.T) {
 		e, root := toolLedgerSandbox(t)
 		command := "pkill node; echo "
 		setToolLedger(t, &toolDenyMaxCommand, 64)
-		toolHook(t, e, "PreToolUse", bashPre("u1", command+strings.Repeat("x", 64-len(command))))
+		toolHookRefused(t, e, bashPre("u1", command+strings.Repeat("x", 64-len(command))))
 		if rows := toolLedgerRows(t, root, e.agent); len(wouldDenyRows(rows)) != 1 {
 			t.Fatalf("rows = %v; want the would-deny row", rows)
 		}
@@ -744,15 +791,20 @@ func TestToolDenyFailsOpen(t *testing.T) {
 }
 
 // a3: matching and non-matching calls alike return nil and print nothing,
-// on all three events.
+// on all three events, but for the PreToolUse of a host-pkill match, which
+// is refused with exit 2 and its reason on stderr (wi_029d1d82821b8513).
 func TestToolDenyPrintsNothing(t *testing.T) {
 	e, root := toolLedgerSandbox(t)
 	setToolLedger(t, &toolLedgerDeadline, 30*time.Second)   // silence and the row count are the subject here, not timing: a hook that reaches its deadline on a loaded host writes no row
 	setToolLedger(t, &toolRedactScanBudget, 30*time.Second) // nor is the scan budget: a hook that passes it writes its rows with no summary
 	for i, command := range []string{"ls", "pkill node", "pkill -f tt-deployer; npm run deploy:static; ssh truenas tailscale up"} {
 		for _, event := range []string{"PreToolUse", "PostToolUse", "PreToolUse", "PostToolUseFailure"} {
-			if r := runToolHook(t, e, "tool", toolPayload(event, bashPre(fmt.Sprintf("u%d", i), command)), nil); r.err != nil || r.out != "" {
-				t.Fatalf("%s %q = %v, output %q; want nil and no output", event, command, r.err, r.out)
+			if event == "PreToolUse" && i > 0 {
+				toolHookRefused(t, e, bashPre(fmt.Sprintf("u%d", i), command))
+				continue
+			}
+			if r := runToolHook(t, e, "tool", toolPayload(event, bashPre(fmt.Sprintf("u%d", i), command)), nil); r.err != nil || r.out != "" || r.exit != -1 {
+				t.Fatalf("%s %q = %v, exit %d, output %q; want nil, no exit and no output", event, command, r.err, r.exit, r.out)
 			}
 		}
 	}
@@ -839,9 +891,7 @@ func TestToolDenyCost(t *testing.T) {
 					e.agent = fmt.Sprintf("agt_cost_%d_%d_%d", n, i, attempt)
 					r := runToolHook(t, e, "tool", toolPayload("PreToolUse", bashPre("u1", c.command)), nil)
 					toolDenyCheck = real
-					if r.err != nil || r.out != "" {
-						t.Fatalf("hook = %v, output %q", r.err, r.out)
-					}
+					requireQuietOrRefused(t, r, check && toolDenyRefuses(toolDenyClassify(c.command)))
 					rows := len(wouldDenyRows(toolLedgerRows(t, root, e.agent)))
 					switch {
 					case !check:
@@ -882,7 +932,8 @@ func TestToolDenyCost(t *testing.T) {
 	}
 }
 
-// a6: a matching pre still returns nil and silent inside the hook's bound.
+// a6: a matching pre still returns inside the hook's bound: refused, with
+// exit 2 and the reason, for these host-pkill matches.
 func TestToolDenyReturnBound(t *testing.T) {
 	for name, command := range map[string]string{"one rule": "pkill node", "four rules": toolDenyAllRules, "64 KiB": toolDenyCapCommand("pkill node; ")} {
 		t.Run(name, func(t *testing.T) {
@@ -891,9 +942,7 @@ func TestToolDenyReturnBound(t *testing.T) {
 			for attempt := 0; attempt < 3; attempt++ {
 				time.Sleep(time.Duration(attempt) * toolLedgerBound)
 				r := runToolHook(t, e, "tool", toolPayload("PreToolUse", bashPre(fmt.Sprintf("u%d", attempt), command)), nil)
-				if r.err != nil || r.out != "" {
-					t.Fatalf("hook = %v, output %q; want nil and no output", r.err, r.out)
-				}
+				requireQuietOrRefused(t, r, true)
 				if elapsed = r.elapsed; elapsed < toolLedgerBound {
 					return
 				}
@@ -1307,12 +1356,12 @@ func TestToolGateRow(t *testing.T) {
 
 	// A deny rule and a gate rule: one row of each, the would-deny row as before.
 	count := len(toolLedgerRows(t, root, e.agent))
-	toolHook(t, e, "PreToolUse", bashPre("u3", "pkill node; tt queue action pull --item wi_1"))
+	toolHook(t, e, "PreToolUse", bashPre("u3", "npm run deploy:static; tt queue action pull --item wi_1"))
 	rows = toolLedgerRows(t, root, e.agent)[count:]
 	if len(rows) != 2 || len(wouldDenyRows(rows)) != 1 || len(wouldReportRows(rows)) != 1 {
 		t.Fatalf("rows = %v; want one would_deny and one would_report", rows)
 	}
-	if rowKeys(rows[0]) != "agent,argsDigest,denyKind,denyRule,denySummary,outcome,run,session,task,time,tool,toolUseId,v" || rows[0]["denySummary"] != "pkill (+1 args)" {
+	if rowKeys(rows[0]) != "agent,argsDigest,denyKind,denyRule,denySummary,outcome,run,session,task,time,tool,toolUseId,v" || rows[0]["denySummary"] != "npm run deploy:static" {
 		t.Fatalf("would-deny row = %v", rows[0])
 	}
 	if rowKeys(rows[1]) != "agent,agentName,argsDigest,outcome,reportRule,reportSummary,reportTag,run,session,task,time,tool,toolUseId,v" || rows[1]["reportSummary"] != "tt queue action (+3 args)" {
@@ -1568,7 +1617,7 @@ func TestLedgerSecretHitsSkipsOnlyDigest(t *testing.T) {
 // a7: whatever goes wrong, no gate row is written, the hook returns nil and
 // prints nothing, and the call's ordinary row is written when it ends.
 func TestToolGateFailsOpen(t *testing.T) {
-	const command = "pkill node; " + toolGateAllRules
+	const command = "npm run deploy:static; " + toolGateAllRules // a report-only deny rule, so the call is not refused
 	// What each failure leaves in the ledger is the subject here, not timing:
 	// a hook that reaches its deadline on a loaded host writes no row.
 	// The deadline passed case sets its own deadlines.
@@ -1717,7 +1766,7 @@ func TestToolGatePrintsNothing(t *testing.T) {
 	e, root := gateSandbox(t)
 	setToolLedger(t, &toolLedgerDeadline, 30*time.Second)   // silence and the row counts are the subject here, not timing: a hook that reaches its deadline on a loaded host writes no row
 	setToolLedger(t, &toolRedactScanBudget, 30*time.Second) // nor is the scan budget: a hook that passes it writes its rows with no summary
-	for i, command := range []string{"tt work-items list", "tt work-items create --title x", toolGateAllRules, "pkill node; " + toolGateAllRules} {
+	for i, command := range []string{"tt work-items list", "tt work-items create --title x", toolGateAllRules, "npm run deploy:static; " + toolGateAllRules} {
 		for _, event := range []string{"PreToolUse", "PostToolUse", "PreToolUse", "PostToolUseFailure"} {
 			if r := runToolHook(t, e, "tool", toolPayload(event, bashPre(fmt.Sprintf("u%d", i), command)), nil); r.err != nil || r.out != "" {
 				t.Fatalf("%s %q = %v, output %q; want nil and no output", event, command, r.err, r.out)
@@ -1786,9 +1835,7 @@ func TestToolGateCost(t *testing.T) {
 					e.agent = fmt.Sprintf("agt_gate_%d_%d_%d", n, i, attempt)
 					r := runToolHook(t, e, "tool", toolPayload("PreToolUse", bashPre("u1", c.command)), nil)
 					toolGateOn = true
-					if r.err != nil || r.out != "" {
-						t.Fatalf("hook = %v, output %q", r.err, r.out)
-					}
+					requireQuietOrRefused(t, r, c.deny > 0)
 					all := toolLedgerRows(t, root, e.agent)
 					rows, deny := len(wouldReportRows(all)), len(wouldDenyRows(all))
 					switch {
@@ -1951,5 +1998,293 @@ func TestToolGateDocCommand(t *testing.T) {
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("summary = %q; want %q", got, want)
+	}
+}
+
+// The host kill refusal (wi_029d1d82821b8513, owner decision 59026 option
+// (a)). Every command here is text fed to the classifier or to the hook as
+// tool input; none is run, so no process is ever signalled.
+
+// The exact command of 2026-11-03 and the rest of option (a).
+var toolDenyRefused = []string{
+	`pkill -f "^sleep 303$" -u $(id -u)`,
+	`killall node`,
+	`kill -9 -1`,
+	`kill -- -1`,
+	`kill -TERM -1`,
+	`kill $(pgrep -f node)`,
+	`kill $(pgrep -P $$ sleep)`,
+	`kill "$(pgrep -u 501 node)"`,
+	"kill `pgrep -P $$ sleep`",
+}
+
+// Safe forms and near misses: a PID from $!, a HUP to one PID, a process
+// group, and a pkill narrowed to a parent.
+var toolDenyAllowed = []string{
+	`kill $!`,
+	`kill -1 12345`,
+	`kill -TERM -12345`,
+	`pkill -u 501 -P $$ sleep`,
+	`kill -1`,
+	`kill -TERM -$PGID`,
+	`kill '$(pgrep x)'`,
+	`kill $((1 + 2))`,
+	`kill $(cat /tmp/job.pid)`,
+	`pgrep -f node; kill 12345`,
+	`kill -0 $(pgrep -f node)`,
+}
+
+// requireToolDenyReason checks a refusal's stderr: the rule and all four
+// safe forms.
+func requireToolDenyReason(t *testing.T, stderr string) {
+	t.Helper()
+	for _, want := range []string{"host-pkill", "$!", "start time", "kill -TERM -PGID only when pid == pgid > 1", "tmux -L SOCKET kill-server"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr %q does not name %q", stderr, want)
+		}
+	}
+	if strings.Count(stderr, "\n") != 1 || !strings.HasSuffix(stderr, "\n") {
+		t.Fatalf("stderr %q is not one line", stderr)
+	}
+}
+
+// requireRefusedRow checks the ledger after a refusal: one host-pkill
+// would_deny row marked denied, and no pending entry.
+func requireRefusedRow(t *testing.T, root, agent string) {
+	t.Helper()
+	rows := wouldDenyRows(toolLedgerRows(t, root, agent))
+	if len(rows) != 1 || rows[0]["denyRule"] != toolDenyHostPkill || rows[0]["denied"] != true {
+		t.Fatalf("would-deny rows = %v; want one host-pkill row with denied true", rows)
+	}
+	if files := toolPendingFiles(t, root, agent); len(files) != 0 {
+		t.Fatalf("pending files after a refusal = %v; want none", files)
+	}
+}
+
+func TestToolDenyRefuseClassify(t *testing.T) {
+	for _, command := range toolDenyRefused {
+		if m := toolDenyClassify(command); !toolDenyRefuses(m) {
+			t.Errorf("%q: matches %s; want host-pkill", command, denyRuleNames(m))
+		}
+	}
+	for _, command := range toolDenyAllowed {
+		if m := toolDenyClassify(command); toolDenyRefuses(m) || len(m) != 0 {
+			t.Errorf("%q: matches %s; want none", command, denyRuleNames(m))
+		}
+	}
+	// The summaries hold fixed words only.
+	for command, want := range map[string]string{
+		`kill -9 -1`:                     "kill -9 -1",
+		`kill -s KILL -1`:                "kill -KILL -1",
+		`kill -- -1`:                     "kill -1",
+		`kill -1 -1`:                     "kill -1 -1",
+		`kill -TERM 12 -1 34`:            "kill -TERM -1 (+2 args)",
+		`kill -FOO -1`:                   "kill -1 (+1 args)",
+		`kill $(pgrep -f secret-name)`:   "kill $(pgrep) (+1 args)",
+		`kill -9 "$(pgrep -u 501 node)"`: "kill $(pgrep) (+2 args)",
+	} {
+		m := toolDenyClassify(command)
+		if len(m) != 1 || m[0].rule != toolDenyHostPkill || strings.Join(m[0].parts, " ") != want {
+			t.Errorf("%q: matches %+v; want host-pkill %q", command, m, want)
+		}
+	}
+	// Inside a shell, an eval, a pipeline or a deeper substitution too.
+	for _, command := range []string{
+		`bash -c 'kill -9 -1'`,
+		`eval "kill \$(pgrep node)"`,
+		`kill $(pgrep -f node | head -1)`,
+		`kill "x$(echo "$(pgrep a)")"`,
+		`sudo kill -9 -1`,
+		`/bin/kill -- -1`,
+	} {
+		if m := toolDenyClassify(command); !toolDenyRefuses(m) {
+			t.Errorf("%q: matches %s; want host-pkill", command, denyRuleNames(m))
+		}
+	}
+}
+
+// a1, a7: a matching PreToolUse exits 2 with the reason on stderr and nothing
+// on stdout, under an agent identity and under the owner helper's file, with
+// and without a tool_use_id. It leaves one denied row, no pending entry, and
+// nothing a later pre would evict as unknown.
+func TestToolDenyRefuseHook(t *testing.T) {
+	setToolLedger(t, &toolLedgerDeadline, 30*time.Second) // the refusal is the subject here, not timing
+	identities := map[string]func(t *testing.T) (env, string, string){
+		"agent": func(t *testing.T) (env, string, string) {
+			e, root := toolLedgerSandbox(t)
+			return e, root, e.agent
+		},
+		"owner helper": func(t *testing.T) (env, string, string) {
+			root, _ := helperLedgerSandbox(t)
+			file := helperLedgerFile()
+			writeHelperLedgerFile(t, file)
+			t.Setenv("CLAUDE_CODE_SESSION_ID", file.Thread)
+			return helperLedgerEnv(t), root, file.Agent
+		},
+	}
+	for name, identity := range identities {
+		for _, form := range []string{"tool_use_id", "queue"} {
+			for i, command := range toolDenyRefused {
+				t.Run(fmt.Sprintf("%s/%s/%d", name, form, i), func(t *testing.T) {
+					e, root, agent := identity(t)
+					clock := setToolLedgerClock(t, time.Now())
+					call := bashPre("u1", command)
+					if name == "owner helper" {
+						call["session_id"] = helperLedgerThread
+					}
+					if form == "queue" {
+						delete(call, "tool_use_id")
+					}
+					r := runToolHook(t, e, "tool", toolPayload("PreToolUse", call), nil)
+					if r.err != nil || r.exit != 2 || r.stdout != "" {
+						t.Fatalf("%q: hook = %v, exit %d, stdout %q; want nil, exit 2 and no stdout", command, r.err, r.exit, r.stdout)
+					}
+					requireToolDenyReason(t, r.stderr)
+					requireRefusedRow(t, root, agent)
+					// A later call past the pending age finds nothing to evict.
+					clock.advance(toolLedgerPendingAge + time.Hour)
+					later := bashPre("u2", "ls")
+					if name == "owner helper" {
+						later["session_id"] = helperLedgerThread
+					}
+					toolHook(t, e, "PreToolUse", later)
+					for _, row := range toolLedgerRows(t, root, agent) {
+						if row["outcome"] == "unknown" {
+							t.Fatalf("a later pre wrote an unknown row: %v", row)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// a2: the other three rules only report, and a session with no Tailterm
+// identity is not refused.
+func TestToolDenyRefuseOnlyHostPkill(t *testing.T) {
+	setToolLedger(t, &toolLedgerDeadline, 30*time.Second)
+	for rule, command := range map[string]string{
+		toolDenyDeployer: `tmux kill-session -t tt-deployer-compact`,
+		toolDenyOldSite:  `npm run deploy:static`,
+		toolDenyTrueNAS:  `ssh truenas tailscale status`,
+	} {
+		e, root := toolLedgerSandbox(t)
+		toolHook(t, e, "PreToolUse", bashPre("u1", command))
+		rows := wouldDenyRows(toolLedgerRows(t, root, e.agent))
+		if len(rows) != 1 || rows[0]["denyRule"] != rule || rows[0]["denied"] != nil {
+			t.Fatalf("%q: would-deny rows = %v; want one %s row, not denied", command, rows, rule)
+		}
+		if files := toolPendingFiles(t, root, e.agent); len(files) != 1 {
+			t.Fatalf("%q: pending files = %v; want the call's", command, files)
+		}
+	}
+	// With pkill among them, only host-pkill's row is marked denied.
+	e, root := toolLedgerSandbox(t)
+	r := runToolHook(t, e, "tool", toolPayload("PreToolUse", bashPre("u1", "npm run deploy:static; pkill node")), nil)
+	if r.exit != 2 || r.stdout != "" {
+		t.Fatalf("hook = %+v; want exit 2", r)
+	}
+	for _, row := range wouldDenyRows(toolLedgerRows(t, root, e.agent)) {
+		if (row["denied"] == true) != (row["denyRule"] == toolDenyHostPkill) {
+			t.Fatalf("row %v: only host-pkill is denied", row)
+		}
+	}
+	// No identity: nothing is read, written or refused.
+	root2 := filepath.Join(t.TempDir(), "tool-ledger")
+	t.Setenv("TAILTERM_TOOL_LEDGER_DIR", root2)
+	for _, hook := range []string{"tool", "tool-deny"} {
+		r := runToolHook(t, env{}, hook, toolPayload("PreToolUse", bashPre("u1", "pkill node")), nil)
+		if r.err != nil || r.exit != -1 || r.out != "" {
+			t.Fatalf("%s with no identity = %+v; want no refusal and no output", hook, r)
+		}
+	}
+	requireEmptyRoot(t, root2)
+}
+
+// a6: the safe forms run.
+func TestToolDenyRefuseAllowed(t *testing.T) {
+	setToolLedger(t, &toolLedgerDeadline, 30*time.Second)
+	for _, hook := range []string{"tool", "tool-deny"} {
+		for _, command := range toolDenyAllowed {
+			e, root := toolLedgerSandbox(t)
+			r := runToolHook(t, e, hook, toolPayload("PreToolUse", bashPre("u1", command)), nil)
+			if r.err != nil || r.exit != -1 || r.out != "" {
+				t.Fatalf("%s %q = %+v; want no refusal and no output", hook, command, r)
+			}
+			if rows := wouldDenyRows(toolLedgerRows(t, root, e.agent)); len(rows) != 0 {
+				t.Fatalf("%s %q: would-deny rows = %v", hook, command, rows)
+			}
+		}
+	}
+}
+
+// codexPre is a PreToolUse payload in the shape Codex 0.179.0 sends for a
+// shell call (the v0 capture of wi_029d1d82821b8513).
+func codexPre(command string) string {
+	b, _ := json.Marshal(map[string]any{
+		"session_id": "01a2a149-ed32-7612-850c-9b6827748762", "turn_id": "01a2a149-ee1f-7f53-ad5b-49f9b9058ae9",
+		"transcript_path": "/codex-home/sessions/rollout.jsonl", "cwd": "/work/dir", "hook_event_name": "PreToolUse",
+		"model": "gpt-6.3-astra", "permission_mode": "bypassPermissions", "tool_name": "Bash",
+		"tool_input": map[string]any{"command": command}, "tool_use_id": "exec-c59c514c-28a5-4fd1-8838-d3911e424d1c",
+	})
+	return string(b)
+}
+
+// a4: tt hook tool-deny refuses the same calls from a Codex payload, writes
+// a row only for a refusal and never keeps a pending entry.
+func TestToolDenyRefuseCodex(t *testing.T) {
+	setToolLedger(t, &toolLedgerDeadline, 30*time.Second)
+	for _, command := range toolDenyRefused {
+		e, root := toolLedgerSandbox(t)
+		r := runToolHook(t, e, "tool-deny", codexPre(command), nil)
+		if r.err != nil || r.exit != 2 || r.stdout != "" {
+			t.Fatalf("%q: hook = %v, exit %d, stdout %q; want exit 2 and no stdout", command, r.err, r.exit, r.stdout)
+		}
+		requireToolDenyReason(t, r.stderr)
+		requireRefusedRow(t, root, e.agent)
+		if _, err := os.Stat(filepath.Join(root, e.agent, "pending")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%q: pending directory exists (%v)", command, err)
+		}
+	}
+	// A report-only match, a plain call and an unreadable payload leave nothing.
+	for _, payload := range []string{codexPre("npm run deploy:static"), codexPre("ls"), "not json", toolPayload("PostToolUse", bashPre("u1", "pkill node"))} {
+		e, root := toolLedgerSandbox(t)
+		if r := runToolHook(t, e, "tool-deny", payload, nil); r.err != nil || r.exit != -1 || r.out != "" {
+			t.Fatalf("%q = %+v; want no refusal and no output", payload, r)
+		}
+		requireEmptyRoot(t, root)
+	}
+}
+
+// a3: a check that misses the deadline allows the call, inside the bound,
+// and writes no row.
+func TestToolDenyRefuseDeadline(t *testing.T) {
+	for _, hook := range []string{"tool", "tool-deny"} {
+		t.Run(hook, func(t *testing.T) {
+			e, root := toolLedgerSandbox(t)
+			setToolLedger(t, &toolLedgerDeadline, 40*time.Millisecond)
+			finished := make(chan struct{})
+			setToolLedger(t, &toolDenyCheck, func(l toolLedger, row toolLedgerRow, tool string, input json.RawMessage) {
+				defer close(finished)
+				time.Sleep(time.Until(l.started.Add(l.deadline + 20*time.Millisecond)))
+				l.wouldDeny(row, tool, input)
+			})
+			payload := toolPayload("PreToolUse", bashPre("u1", "kill -9 -1"))
+			if hook == "tool-deny" {
+				payload = codexPre("kill -9 -1")
+			}
+			r := runToolHook(t, e, hook, payload, nil)
+			if r.err != nil || r.exit != -1 || r.out != "" || r.elapsed > toolLedgerBound {
+				t.Fatalf("hook = %+v; want no refusal, no output, inside %v", r, toolLedgerBound)
+			}
+			select {
+			case <-finished:
+			case <-time.After(5 * time.Second):
+				// On a loaded host the deadline can pass before the check starts.
+			}
+			if rows := toolLedgerRows(t, root, e.agent); len(rows) != 0 {
+				t.Fatalf("rows after a late check = %v; want none", rows)
+			}
+		})
 	}
 }

@@ -15,24 +15,33 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
 )
 
-// The tool-call ledger (feature wi_f38d51348f280538) is observe-only. Claude
-// Code runs `tt hook tool` on PreToolUse, PostToolUse and PostToolUseFailure;
-// each tool call leaves one private local row. The hook never writes to
-// stderr, never talks to the hub, and cannot make tt exit non-zero, so it
-// cannot deny or delay a call. See docs/claude-wake.md.
+// The tool-call ledger (feature wi_f38d51348f280538) observes. Claude Code
+// runs `tt hook tool` on PreToolUse, PostToolUse and PostToolUseFailure;
+// each tool call leaves one private local row. The hook never talks to the
+// hub and returns within its deadline, so it cannot delay a call. It denies
+// one kind of call only: see the host kill refusal below. See
+// docs/claude-wake.md.
 //
 // It writes to stdout in one case only: secret redaction (tool_redact.go),
 // which is off unless the host's relay.json says otherwise, answers a
 // PostToolUse with the same output and its token-shaped values replaced.
 //
-// The would-deny report (tool_deny.go) is report-only: a PreToolUse whose
-// Bash command matches a protected-operation rule leaves one extra row per
-// rule. It prints nothing and denies nothing.
+// The would-deny report (tool_deny.go): a PreToolUse whose Bash command
+// matches a protected-operation rule leaves one extra row per rule. Three
+// rules only report. The host kill refusal (owner decision 59026 option (a),
+// wi_029d1d82821b8513) refuses a call that matches host-pkill: its row
+// carries denied, its pending entry is removed, and tt writes the reason on
+// stderr and exits 2, which Claude Code and Codex read as a denial. It is the
+// only case in which the hook writes to stderr or exits non-zero. A check
+// that does not decide within the deadline allows the call and writes no row.
+// Codex runs `tt hook tool-deny` on PreToolUse, which refuses the same calls
+// and keeps no pending entries, as Codex has no ledger post hook.
 //
 // The owned-paths report (tool_scope.go) is report-only too: a PreToolUse of
 // an edit tool whose file is outside the paths of the agent's latest ASSIGN
@@ -58,10 +67,44 @@ import (
 // session, read from the host helper file (bug wi_b3e8ecd5a2ee01b3).
 
 // hookHandlers holds the tt hook names that cmdHook hands over before it
-// reads stdin. A handler has no return value, so it cannot fail the runtime.
+// reads stdin. A handler has no return value, so it cannot fail the runtime;
+// only the host kill refusal ends tt through toolHookExit.
 var hookHandlers = map[string]func(e env, args []string){}
 
-func init() { hookHandlers["tool"] = toolLedgerHook }
+func init() {
+	hookHandlers["tool"] = toolLedgerHook
+	hookHandlers["tool-deny"] = toolDenyHook
+}
+
+// toolHookExit ends tt with the refusal's exit code. Tests replace it, since
+// cmdHook runs in the test binary.
+var toolHookExit = os.Exit
+
+// toolDenyReason is the one line a refused call gets on stderr. It names the
+// rule and the safe ways to stop a process.
+const toolDenyReason = "tt refused this command (rule host-pkill): it can signal every process of this user, all agents included. " +
+	"Stop only your own processes: a PID from $!, a recorded PID checked against its start time, " +
+	"kill -TERM -PGID only when pid == pgid > 1, or tmux -L SOCKET kill-server.\n"
+
+// The states of a hook's refusal, held in toolLedger.refusal. The check moves
+// it from open to refused once the call is denied and its pending entry is
+// gone; the handler moves it from open to closed when it stops waiting. So a
+// refusal the check decides after the handler has allowed the call is never
+// published, and one it published is always acted on.
+const (
+	toolRefusalOpen int32 = iota
+	toolRefusalRefused
+	toolRefusalClosed
+)
+
+// toolHookFinish runs when a hook handler stops waiting: it refuses the call
+// when the check already did, and otherwise closes the refusal.
+func toolHookFinish(refusal *atomic.Int32) {
+	if refusal.Swap(toolRefusalClosed) == toolRefusalRefused {
+		fmt.Fprint(os.Stderr, toolDenyReason)
+		toolHookExit(2)
+	}
+}
 
 // Variables rather than constants so tests can change them. A hook call
 // copies them once, before its goroutine starts.
@@ -110,6 +153,12 @@ type toolLedger struct {
 	// The would-deny report (tool_deny.go), run after a pre is recorded.
 	deny    func(toolLedger, toolLedgerRow, string, json.RawMessage)
 	denyMax int
+	// The host kill refusal: the state the handler acts on, nil where a call
+	// cannot be refused, and the pending file this pre created, which a
+	// refusal removes. denyOnly is the Codex hook, which keeps no pending.
+	refusal  *atomic.Int32
+	pending  string
+	denyOnly bool
 	// The owned-paths report (tool_scope.go), run after the would-deny report.
 	scope func(toolLedger, toolLedgerRow, string, json.RawMessage, string)
 	// The handler-gate report (tool_deny.go), part of the would-deny check.
@@ -166,6 +215,8 @@ type toolLedgerRow struct {
 	DenyRule    string `json:"denyRule,omitempty"`
 	DenyKind    string `json:"denyKind,omitempty"`
 	DenySummary string `json:"denySummary,omitempty"`
+	// Only on the host-pkill would_deny row of a call that was refused.
+	Denied bool `json:"denied,omitempty"`
 	// Only on a would_report row: the rule, then the path and ASSIGN of an
 	// owned-paths row (tool_scope.go) or the tag, summary and agent name of a
 	// handler-gate row (tool_deny.go).
@@ -237,6 +288,7 @@ func toolLedgerHook(e env, _ []string) {
 		deny: toolDenyCheck, denyMax: toolDenyMaxCommand, scope: toolScopeCheck,
 		gate: toolGateOn, name: e.agentName, hub: os.Getenv("TAILTERM_HUB"),
 		evidenceBudget: toolEvidenceOutputBudget, commitBudget: toolEvidenceCommitBudget,
+		refusal: &atomic.Int32{},
 	}
 	in := os.Stdin
 	done := make(chan struct{})
@@ -264,6 +316,7 @@ func toolLedgerHook(e env, _ []string) {
 	case <-done:
 	case <-timer.C:
 	}
+	toolHookFinish(l.refusal)
 }
 
 func (l toolLedger) record(in io.Reader) {
@@ -292,8 +345,9 @@ func (l toolLedger) record(in io.Reader) {
 		if verify.kinds != nil && !verify.moved {
 			commit = l.awaitCommit(startEvidenceCommit(cwd))
 		}
-		l.pre(row, p.Session, commit)
-		// After the pending entry is written, so the check cannot lose the pairing.
+		l.pending = l.pre(row, p.Session, commit)
+		// After the pending entry is written, so the check cannot lose the
+		// pairing. A refusal removes the entry before it is published.
 		if l.deny != nil {
 			l.deny(l, row, p.Tool, p.Input)
 		}
@@ -388,12 +442,12 @@ func toolPendingQueuePrefix(session string) string {
 // commit is a verification command's HEAD. An entry too large with it is
 // written without it, so the start is still recorded and the post reads the
 // commit itself.
-func (l toolLedger) pre(row toolLedgerRow, session, commit string) {
+func (l toolLedger) pre(row toolLedgerRow, session, commit string) (created string) {
 	if err := os.MkdirAll(l.pendingDir(), 0700); err != nil {
-		return
+		return ""
 	}
 	if l.evict() >= l.maxPending+toolLedgerEvictBatch {
-		return
+		return ""
 	}
 	start := l.now()
 	entry := toolLedgerPending{Start: start.UnixNano(), Session: row.Session, ToolUseID: row.ToolUseID, Tool: row.Tool, Digest: row.ArgsDigest, Commit: commit}
@@ -403,37 +457,45 @@ func (l toolLedger) pre(row toolLedgerRow, session, commit string) {
 		data, err = json.Marshal(entry)
 	}
 	if err != nil || len(data) > toolLedgerPendingBytes {
-		return // the post still writes the row from its own input
+		return "" // the post still writes the row from its own input
 	}
 	if row.ToolUseID != "" {
-		l.createPending(toolPendingIDName(session, row.ToolUseID), data, start)
-		return
+		name := toolPendingIDName(session, row.ToolUseID)
+		if done, made := l.createPending(name, data, start); done && made {
+			return name
+		}
+		return ""
 	}
 	// Without an id each call gets its own file; names sort by start time.
 	for nanos, tries := start.UnixNano(), 0; tries < 8; nanos, tries = nanos+1, tries+1 {
 		name := fmt.Sprintf("%s%020d-%d.json", toolPendingQueuePrefix(session), nanos, os.Getpid())
-		if l.createPending(name, data, start) {
-			return
+		if done, made := l.createPending(name, data, start); done {
+			if made {
+				return name
+			}
+			return ""
 		}
 	}
+	return ""
 }
 
-// createPending reports whether it created the file. Its modification time
-// is the call's start, which is what eviction orders by.
-func (l toolLedger) createPending(name string, data []byte, start time.Time) bool {
+// createPending reports whether it is done, and whether it left the file.
+// Its modification time is the call's start, which is what eviction orders
+// by.
+func (l toolLedger) createPending(name string, data []byte, start time.Time) (done, made bool) {
 	path := filepath.Join(l.pendingDir(), name)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return !errors.Is(err, os.ErrExist) // any other failure will not improve on a retry
+		return !errors.Is(err, os.ErrExist), false // any other failure will not improve on a retry
 	}
 	_, err = f.Write(data)
 	_ = f.Close()
 	if err != nil {
 		_ = os.Remove(path)
-		return true
+		return true, false
 	}
 	_ = os.Chtimes(path, start, start)
-	return true
+	return true, true
 }
 
 // toolPendingFile also matches an eviction claim, "e-" before the name.
@@ -1115,4 +1177,59 @@ func toolEvidenceHash(s string) bool {
 		}
 	}
 	return true
+}
+
+// toolDenyHook is `tt hook tool-deny`, the Codex PreToolUse hook: the host
+// kill refusal without the ledger. It resolves the identity as
+// toolLedgerHook does, under the same deadline, classifies a shell call's
+// command and refuses it as the Claude hook does. It writes ledger rows only
+// for a refused call and never creates, claims or evicts a pending entry,
+// since Codex has no post hook to pair one with.
+func toolDenyHook(e env, _ []string) {
+	root := toolLedgerRoot()
+	if root == "" || e.agent != "" && (e.task == "" || e.hub == "" || !toolLedgerAgentOK(e.agent)) {
+		return
+	}
+	l := toolLedger{
+		started: time.Now(), deadline: toolLedgerDeadline, maxInput: toolLedgerMaxInput, maxBytes: toolLedgerMaxBytes,
+		lockWait: toolLedgerLockWait, now: toolLedgerNow, write: toolLedgerWrite, remove: toolLedgerRemove,
+		token: e.token, redactBudget: toolRedactScanBudget, denyMax: toolDenyMaxCommand,
+		gate: toolGateOn, name: e.agentName, hub: os.Getenv("TAILTERM_HUB"),
+		refusal: &atomic.Int32{}, denyOnly: true,
+	}
+	deny := toolDenyCheck
+	in := os.Stdin
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		if e.agent == "" {
+			helper, ok := offlineOwnerHelper()
+			if !ok || e.task != "" && e.task != helper.Task || e.runID != "" && e.runID != helper.Run {
+				return
+			}
+			e.task, e.agent, e.runID = helper.Task, helper.Agent, helper.Run
+			l.helper, l.name = true, helper.Name
+		}
+		l.dir, l.task, l.agent, l.run = filepath.Join(root, e.agent), toolLedgerCut(e.task), e.agent, toolLedgerCut(e.runID)
+		data, err := io.ReadAll(io.LimitReader(in, l.maxInput+1))
+		if err != nil || int64(len(data)) > l.maxInput || time.Since(l.started) >= l.deadline || deny == nil {
+			return
+		}
+		var p toolHookInput
+		if json.Unmarshal(data, &p) != nil || p.Event != "PreToolUse" {
+			return
+		}
+		// Codex 0.179.0 sends a shell call as Claude does: tool_name Bash and
+		// tool_input.command a string (the v0 capture of wi_029d1d82821b8513).
+		row := toolLedgerRow{Session: toolLedgerCut(p.Session), Tool: toolLedgerCut(p.Tool), ToolUseID: toolLedgerCut(p.ToolUseID), ArgsDigest: toolArgsDigest(p.Input)}
+		deny(l, row, p.Tool, p.Input)
+	}()
+	timer := time.NewTimer(l.deadline)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+	toolHookFinish(l.refusal)
 }

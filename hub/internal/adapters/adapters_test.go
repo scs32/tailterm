@@ -79,6 +79,9 @@ func TestClaudeHooksIsValidJSON(t *testing.T) {
 	if ToolHookTimeoutSeconds != 5 || HookTimeoutSeconds("tool") != 5 || HookTimeoutSeconds("stop") != 0 {
 		t.Errorf("timeouts: tool %d, stop %d", HookTimeoutSeconds("tool"), HookTimeoutSeconds("stop"))
 	}
+	if HookTimeoutSeconds("tool-deny") != 5 {
+		t.Errorf("timeouts: tool-deny %d", HookTimeoutSeconds("tool-deny"))
+	}
 	if HandoffHookTimeoutSeconds != 5 || HookTimeoutSeconds("handoff") != 5 || HookTimeoutSeconds("session-start") != 0 {
 		t.Errorf("timeouts: handoff %d, session-start %d", HookTimeoutSeconds("handoff"), HookTimeoutSeconds("session-start"))
 	}
@@ -127,6 +130,9 @@ func TestParseHookCommandRoundTrip(t *testing.T) {
 	}
 }
 
+// The Codex hooks.json wires UserPromptSubmit, Stop and, for the host kill
+// refusal (wi_029d1d82821b8513), PreToolUse to tt hook tool-deny with the
+// tool hook's timeout, in seconds as Codex reads it.
 func TestCodexHooksJSONHasPromptAndStop(t *testing.T) {
 	var raw struct {
 		Hooks map[string][]map[string]json.RawMessage
@@ -134,10 +140,10 @@ func TestCodexHooksJSONHasPromptAndStop(t *testing.T) {
 	if err := json.Unmarshal([]byte(CodexHooksJSON("/a b/tt")), &raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw.Hooks) != 2 {
-		t.Errorf("hooks.json wires %d events; want 2", len(raw.Hooks))
+	if len(raw.Hooks) != 3 {
+		t.Errorf("hooks.json wires %d events; want 3", len(raw.Hooks))
 	}
-	for ev, name := range map[string]string{"UserPromptSubmit": "prompt", "Stop": "stop"} {
+	for ev, name := range map[string]string{"UserPromptSubmit": "prompt", "Stop": "stop", "PreToolUse": "tool-deny"} {
 		group := raw.Hooks[ev]
 		if len(group) != 1 {
 			t.Errorf("%s has %d groups; want 1", ev, len(group))
@@ -146,12 +152,15 @@ func TestCodexHooksJSONHasPromptAndStop(t *testing.T) {
 		if _, restricted := group[0]["matcher"]; restricted || len(group[0]) != 1 {
 			t.Errorf("%s group is not a bare hooks list: %s", ev, group[0])
 		}
-		var entries []struct{ Type, Command string }
+		var entries []struct {
+			Type, Command string
+			Timeout       int
+		}
 		if err := json.Unmarshal(group[0]["hooks"], &entries); err != nil {
 			t.Fatal(err)
 		}
 		want := "'/a b/tt' hook " + name
-		if len(entries) != 1 || entries[0].Type != "command" || entries[0].Command != want {
+		if len(entries) != 1 || entries[0].Type != "command" || entries[0].Command != want || entries[0].Timeout != HookTimeoutSeconds(name) {
 			t.Errorf("%s entries = %+v; want one command %q", ev, entries, want)
 			continue
 		}

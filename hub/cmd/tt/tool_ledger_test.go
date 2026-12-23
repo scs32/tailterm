@@ -68,10 +68,18 @@ func (c *toolLedgerClock) advance(d time.Duration) {
 	c.at.Store(&next)
 }
 
+// Any hook run outside runToolHook that reaches the host kill refusal fails
+// loudly here instead of ending the test binary with exit status 2.
+func init() {
+	toolHookExit = func(code int) { panic(fmt.Sprintf("toolHookExit(%d) called outside runToolHook", code)) }
+}
+
 type toolHookRun struct {
-	out     string // stdout and stderr together
-	err     error
-	elapsed time.Duration
+	out            string // stdout and stderr together
+	stdout, stderr string
+	exit           int // the code toolHookExit was called with, or -1
+	err            error
+	elapsed        time.Duration
 }
 
 // runToolHook runs cmdHook with stdin, stdout and stderr replaced. A nil
@@ -96,17 +104,35 @@ func runToolHook(t *testing.T, e env, name, payload string, stdin *os.File) tool
 		t.Fatal(err)
 	}
 	defer sink.Close()
+	errSink, err := os.Create(filepath.Join(dir, "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer errSink.Close()
+	exit := -1
+	oldExit := toolHookExit
+	toolHookExit = func(code int) {
+		if exit != -1 {
+			panic("toolHookExit called twice")
+		}
+		exit = code
+	}
 	oldIn, oldOut, oldErr := os.Stdin, os.Stdout, os.Stderr
-	os.Stdin, os.Stdout, os.Stderr = stdin, sink, sink
+	os.Stdin, os.Stdout, os.Stderr = stdin, sink, errSink
 	start := time.Now()
 	runErr := cmdHook(e, []string{name})
 	elapsed := time.Since(start)
 	os.Stdin, os.Stdout, os.Stderr = oldIn, oldOut, oldErr
+	toolHookExit = oldExit
 	out, err := os.ReadFile(sink.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return toolHookRun{string(out), runErr, elapsed}
+	errOut, err := os.ReadFile(errSink.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return toolHookRun{string(out) + string(errOut), string(out), string(errOut), exit, runErr, elapsed}
 }
 
 func toolPayload(event string, fields map[string]any) string {
@@ -122,8 +148,8 @@ func toolPayload(event string, fields map[string]any) string {
 // every invocation must have.
 func toolHook(t *testing.T, e env, event string, fields map[string]any) {
 	t.Helper()
-	if r := runToolHook(t, e, "tool", toolPayload(event, fields), nil); r.err != nil || r.out != "" {
-		t.Fatalf("%s hook = %v, output %q; want nil and no output", event, r.err, r.out)
+	if r := runToolHook(t, e, "tool", toolPayload(event, fields), nil); r.err != nil || r.out != "" || r.exit != -1 {
+		t.Fatalf("%s hook = %v, exit %d, output %q; want nil, no exit and no output", event, r.err, r.exit, r.out)
 	}
 }
 
@@ -175,8 +201,8 @@ func requireEmptyRoot(t *testing.T, root string) {
 // hooks, codex and unknown names take the code that was there before.
 func TestHookRegistryHoldsToolAndHandoff(t *testing.T) {
 	e, root := toolLedgerSandbox(t)
-	if len(hookHandlers) != 3 || hookHandlers["tool"] == nil || hookHandlers["handoff"] == nil || hookHandlers["redact"] == nil {
-		t.Fatalf("registry = %v; want exactly tool, handoff and redact", hookHandlers)
+	if len(hookHandlers) != 4 || hookHandlers["tool"] == nil || hookHandlers["tool-deny"] == nil || hookHandlers["handoff"] == nil || hookHandlers["redact"] == nil {
+		t.Fatalf("registry = %v; want exactly tool, tool-deny, handoff and redact", hookHandlers)
 	}
 	if r := runToolHook(t, e, "nope", "{}", nil); r.err == nil || r.err.Error() != `unknown hook "nope"` {
 		t.Fatalf("unknown hook = %v", r.err)
@@ -193,6 +219,20 @@ func TestHookRegistryHoldsToolAndHandoff(t *testing.T) {
 	w.Close()
 	if left, _ := io.ReadAll(r); string(left) != "unread" {
 		t.Fatalf("stdin was read with no identity: %q left", left)
+	}
+	// The Codex hook leaves a call with no identity alone just the same.
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	_, _ = w2.WriteString("unread")
+	if run := runToolHook(t, env{}, "tool-deny", "", r2); run.err != nil || run.out != "" || run.exit != -1 || run.elapsed > toolLedgerBound {
+		t.Fatalf("tool-deny hook with no identity = %+v", run)
+	}
+	w2.Close()
+	if left, _ := io.ReadAll(r2); string(left) != "unread" {
+		t.Fatalf("tool-deny read stdin with no identity: %q left", left)
 	}
 	requireEmptyRoot(t, root)
 }
