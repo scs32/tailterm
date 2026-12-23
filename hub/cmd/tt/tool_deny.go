@@ -214,6 +214,39 @@ type toolDenyScan struct {
 	hubHost, hubPort string
 	gates            []toolDenyMatch
 	fed              bool // the command being matched has its standard input fed
+	// The loop variables that hold PIDs a pgrep or a filtered ps listing
+	// chose, by name, with the kind and summary a kill of one is reported
+	// with (wi_24d427e326911404). Kept for the rest of the command.
+	lists map[string]toolDenyList
+}
+
+// toolDenyList is a loop variable a kill of which fires host-pkill.
+type toolDenyList struct {
+	kind string
+	sum  toolDenySum
+}
+
+// toolDenyPgrep is what a pgrep tells a command it pipes into: its summary,
+// and whether no option narrows its match.
+type toolDenyPgrep struct {
+	sum  toolDenySum
+	wide bool
+}
+
+// with returns a copy of a summary with more fixed words, sharing nothing.
+func (s toolDenySum) with(parts ...string) toolDenySum {
+	out := toolDenySum{parts: append([]string(nil), s.parts...), omitted: s.omitted}
+	for _, part := range parts {
+		out.add(part)
+	}
+	return out
+}
+
+func (c *toolDenyScan) list(name, kind string, sum toolDenySum) {
+	if c.lists == nil {
+		c.lists = map[string]toolDenyList{}
+	}
+	c.lists[name] = toolDenyList{kind, sum}
 }
 
 func (c *toolDenyScan) add(rule, kind string, sum toolDenySum) {
@@ -240,19 +273,20 @@ func (c *toolDenyScan) shell(text string, depth int) {
 		c.failed = true
 		return
 	}
-	// The wide pgrep calls of this text, by index, for a kill they pipe into.
-	var pgreps map[int]*toolDenySum
+	// The pgrep calls of this text, by index, for a kill or a read they pipe
+	// into.
+	var pgreps map[int]*toolDenyPgrep
 	for i, words := range p.cmds {
 		in := p.stdin[i]
-		in.pgrepSub = p.pgreps[i]
+		in.pgrepSub, in.psSub = p.pgreps[i], p.psLists[i]
 		if in.from > 0 {
 			in.pgrep = pgreps[in.from-1]
 		}
-		if sum := c.command(words, depth, in); sum != nil {
+		if pgrep := c.command(words, depth, in); pgrep != nil {
 			if pgreps == nil {
-				pgreps = map[int]*toolDenySum{}
+				pgreps = map[int]*toolDenyPgrep{}
 			}
-			pgreps[i] = sum
+			pgreps[i] = pgrep
 		}
 	}
 }
@@ -263,9 +297,9 @@ func (c *toolDenyScan) nested(text string, depth int) {
 	}
 }
 
-// command classifies one simple command. For a pgrep with no option that
-// narrows it, it returns the summary a kill it pipes into is reported with.
-func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *toolDenySum {
+// command classifies one simple command. For a pgrep it returns its summary
+// and whether an option narrows it, for a kill or a read it pipes into.
+func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *toolDenyPgrep {
 	words = toolDenyCommandWords(words)
 	if len(words) == 0 {
 		return nil
@@ -276,21 +310,29 @@ func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *too
 		if toolDenySendsNothing(name, args) {
 			return nil
 		}
-		if name == "kill" && in.pgrep != nil {
+		if name == "kill" && in.pgrep != nil && in.pgrep.wide {
 			// pgrep -f PATTERN | xargs kill signals all that pgrep lists.
-			c.add(toolDenyHostPkill, "pgrep", *in.pgrep)
+			c.add(toolDenyHostPkill, "pgrep", in.pgrep.sum.with("|", "kill"))
 		}
 		if name == "kill" {
-			c.kill(args, in.pgrepSub)
+			c.kill(args, in)
 		} else {
 			c.pkill(name, args)
 		}
 		c.deployer(name, name, "", 0, args)
 	case "pgrep":
-		if sum, wide := c.pkillScope(name, args); wide {
-			sum.add("|")
-			sum.add("kill")
-			return &sum
+		sum, wide := c.pkillScope(name, args)
+		return &toolDenyPgrep{sum, wide}
+	case "for":
+		c.forLoop(args, in)
+	case "read":
+		if in.pgrep != nil {
+			// pgrep node | while read p; do kill $p; done: any pgrep, as for
+			// a pgrep substitution in a kill.
+			sum := in.pgrep.sum.with("|", "read", "kill")
+			for _, v := range toolDenyReadNames(args) {
+				c.list(v, "pgrep", sum)
+			}
 		}
 	case "tmux":
 		c.tmux(args)
@@ -320,6 +362,93 @@ func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *too
 		c.nested(strings.Join(args, " "), depth)
 	}
 	return nil
+}
+
+// forLoop reads the head of a for loop, for NAME in WORDS, as a command of
+// its own: the parser ends it at the ";" or new line before "do". When a
+// word of the list holds a substitution that runs pgrep, or that filters a
+// ps listing with grep, awk or sed, NAME holds the PIDs it chose and a kill
+// of it later in the command fires host-pkill. A list of recorded PIDs or
+// of a PID file's contents does not.
+func (c *toolDenyScan) forLoop(args []string, in toolDenyStdin) {
+	if len(args) < 2 || args[1] != "in" || !toolDenyAssignment(args[0]+"=") {
+		return // for ((;;)), or for NAME with no list: "$@"
+	}
+	kind, word := "", ""
+	switch {
+	case in.pgrepSub:
+		kind, word = "pgrep", "$(pgrep)"
+	case in.psSub:
+		kind, word = "ps", "$(ps)"
+	default:
+		return
+	}
+	sum := toolDenySum{omitted: len(args) - 2}
+	sum.add("for")
+	sum.add(word)
+	sum.add("kill")
+	c.list(args[0], kind, sum)
+}
+
+// toolDenyReadNames returns the variables a read sets: its operands after
+// its options, the array of -a, or REPLY when it names none. The values of
+// -d, -i, -n, -N, -p, -t and -u are stepped over.
+func toolDenyReadNames(args []string) (names []string) {
+	i := 0
+	for ; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if len(a) < 2 || a[0] != '-' {
+			break
+		}
+		at := strings.IndexAny(a[1:], "adinNptu") + 1
+		if at == 0 {
+			continue
+		}
+		value := a[at+1:]
+		if value == "" && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		if a[at] == 'a' {
+			names = append(names, value)
+		}
+	}
+	names = append(names, args[min(i, len(args)):]...)
+	if len(names) == 0 {
+		names = []string{"REPLY"}
+	}
+	return names
+}
+
+// listed returns the first loop variable in c.lists that a word expands, as
+// $NAME or ${NAME...}, and false when it expands none.
+func (c *toolDenyScan) listed(word string) (toolDenyList, bool) {
+	for i := 0; i < len(word); i++ {
+		if word[i] != '$' {
+			continue
+		}
+		start := i + 1
+		if start < len(word) && word[start] == '{' {
+			start++
+		}
+		end := start
+		for end < len(word) && toolDenyIdentByte(word[end]) {
+			end++
+		}
+		if l, ok := c.lists[word[start:end]]; ok && end > start {
+			return l, true
+		}
+		i = end - 1
+	}
+	return toolDenyList{}, false
+}
+
+func toolDenyIdentByte(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 // toolDenyShellArgs reads the options of bash, sh or zsh. It returns the
@@ -422,13 +551,21 @@ func toolDenyKillallSignal(args []string, i int) (sig string, at int, ok bool) {
 //     and one "--". So kill -9 -1, kill -TERM -1, kill -- -1 and kill -1 -1
 //     fire, and kill -1 12345, a HUP to one PID, does not;
 //   - one a word of which holds a $( ) or backtick substitution running
-//     pgrep (sub), whatever options the pgrep has: kill $(pgrep -f node) and
-//     kill "$(pgrep -P $$ sleep)" both fire. A PID from $! or a recorded PID
-//     is the safe form.
+//     pgrep (in.pgrepSub), whatever options the pgrep has: kill $(pgrep -f
+//     node) and kill "$(pgrep -P $$ sleep)" both fire. A PID from $! or a
+//     recorded PID is the safe form;
+//   - one a word of which holds a substitution that filters a ps listing
+//     with grep, awk or sed (in.psSub, wi_24d427e326911404): kill $(ps aux |
+//     grep node | awk '{print $2}'). kill $(ps -o pid= -p 123) filters
+//     nothing and does not fire;
+//   - one whose operand expands a loop variable in c.lists: the NAME of a
+//     for loop over either substitution, or a variable a read fed by pgrep
+//     sets (wi_24d427e326911404).
 //
 // The summary holds fixed words only: kill, its signal when it is a known
-// one, -1 or $(pgrep), and a count of the rest.
-func (c *toolDenyScan) kill(args []string, sub bool) {
+// one, -1, $(pgrep) or $(ps), and a count of the rest; for a loop variable,
+// the loop's summary.
+func (c *toolDenyScan) kill(args []string, in toolDenyStdin) {
 	sum := toolDenySum{}
 	sum.add("kill")
 	i := 0
@@ -450,21 +587,31 @@ func (c *toolDenyScan) kill(args []string, sub bool) {
 	if i < len(args) && args[i] == "--" {
 		i++
 	}
-	all := false
+	all, looped := false, false
+	var list toolDenyList
 	for _, a := range args[min(i, len(args)):] {
 		all = all || len(a) > 1 && a[0] == '-' && toolDenyDigits(a[1:]) && strings.TrimLeft(a[1:], "0") == "1"
+		if !looped && len(c.lists) > 0 {
+			list, looped = c.listed(a)
+		}
 	}
 	switch {
 	case all:
 		sum.add("-1")
 		sum.omitted += len(args) - min(i, len(args)) - 1
 		c.add(toolDenyHostPkill, "kill", sum)
-	case sub:
+	case in.pgrepSub, in.psSub:
+		kind, word := "pgrep", "$(pgrep)"
+		if !in.pgrepSub {
+			kind, word = "ps", "$(ps)"
+		}
 		sum = toolDenySum{}
 		sum.add("kill")
-		sum.add("$(pgrep)")
+		sum.add(word)
 		sum.omitted += len(args)
-		c.add(toolDenyHostPkill, "pgrep", sum)
+		c.add(toolDenyHostPkill, kind, sum)
+	case looped:
+		c.add(toolDenyHostPkill, list.kind, list.sum)
 	}
 }
 
@@ -995,6 +1142,8 @@ func toolDenyCommandWords(words []string) []string {
 				return nil // a lookup, nothing runs
 			}
 			words = toolDenySkipOptions(words[1:], "")
+		case "builtin": // runs the shell's own kill, read or eval (wi_24d427e326911404)
+			words = toolDenySkipOptions(words[1:], "")
 		case "exec":
 			words = toolDenySkipOptions(words[1:], "a")
 		case "time":
@@ -1051,9 +1200,16 @@ type toolDenyParser struct {
 	stdin map[int]toolDenyStdin // by index in cmds, for the commands that are fed
 	// By index in cmds, the commands one of whose words holds a substitution
 	// that runs pgrep, however deep (wi_029d1d82821b8513).
-	pgreps  map[int]bool
-	scanned int  // bytes read looking for the end of an arithmetic
-	failed  bool // substitutions nested too deep to follow
+	pgreps map[int]bool
+	// The same for a substitution that filters a ps listing: a grep, awk or
+	// sed that ps pipes into, directly or through other commands
+	// (wi_24d427e326911404).
+	psLists map[int]bool
+	// By index in cmds: psPipes, a ps or a command a ps pipeline pipes into;
+	// psFilters, a grep, awk or sed among those.
+	psPipes, psFilters map[int]bool
+	scanned            int  // bytes read looking for the end of an arithmetic
+	failed             bool // substitutions nested too deep to follow
 }
 
 // toolDenyStdin is what a simple command's standard input is known to be.
@@ -1061,12 +1217,17 @@ type toolDenyStdin struct {
 	fed  bool   // a pipe, a redirect or a heredoc feeds it
 	doc  string // the body of its heredoc
 	from int    // 1 + the index in cmds of the command that pipes into it, or 0
-	// Set by the scan, not the parser: the summary of a pgrep that pipes
-	// into it and that no option narrows.
-	pgrep *toolDenySum
+	// Set by the scan, not the parser: a pgrep that pipes into it.
+	pgrep *toolDenyPgrep
 	// Not about standard input: one of its words holds a substitution that
-	// runs pgrep, from the parser's pgreps.
-	pgrepSub bool
+	// runs pgrep, from the parser's pgreps, or one that filters a ps
+	// listing, from its psLists.
+	pgrepSub, psSub bool
+}
+
+// toolDenyFilters are the commands that pick PIDs out of a ps listing.
+var toolDenyFilters = map[string]bool{
+	"grep": true, "egrep": true, "fgrep": true, "awk": true, "gawk": true, "mawk": true, "nawk": true, "sed": true, "gsed": true,
 }
 
 // toolDenySpecial marks the bytes that can end a run of plain word text.
@@ -1122,6 +1283,7 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 		pattern  bool // inside a case pattern list, up to its ")"
 		cond     bool // inside [[ ]]
 		pgrepSub bool // a substitution in the command's words runs pgrep
+		psSub    bool // one filters a ps listing
 		// Every word of the command so far is a keyword, so the next starts
 		// a command. Kept as words grows, never found by reading them again.
 		leads = true
@@ -1192,22 +1354,49 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 				}
 				p.pgreps[len(p.cmds)] = true
 			}
+			if psSub {
+				if p.psLists == nil {
+					p.psLists = map[int]bool{}
+				}
+				p.psLists[len(p.cmds)] = true
+			}
+			// A ps, or a command a ps pipeline pipes into; and a grep, awk or
+			// sed fed that way, which filters the listing.
+			if cmd := toolDenyCommandWords(words); len(cmd) > 0 {
+				name := toolDenyBase(cmd[0])
+				fromPs := piped && p.psPipes[pipeFrom-1]
+				if name == "ps" || fromPs {
+					if p.psPipes == nil {
+						p.psPipes = map[int]bool{}
+					}
+					p.psPipes[len(p.cmds)] = true
+				}
+				if fromPs && toolDenyFilters[name] {
+					if p.psFilters == nil {
+						p.psFilters = map[int]bool{}
+					}
+					p.psFilters[len(p.cmds)] = true
+				}
+			}
 			p.cmds = append(p.cmds, words)
 			words, leads = nil, true
 			piped = false
 		}
 		docsFrom = len(heredocs)
-		fed, pgrepSub = false, false
+		fed, pgrepSub, psSub = false, false, false
 	}
 	// expanded notes a substitution read since the command count was from
-	// that runs pgrep. The commands it lists come after from, its own and
-	// those nested in it, so each is looked at once per level it is in.
+	// that runs pgrep, or that filters a ps listing (p.psFilters). The
+	// commands it lists come after from, its own and those nested in it, so
+	// each is looked at once per level it is in.
 	expanded := func(from int) {
-		for _, cmd := range p.cmds[from:] {
-			if words := toolDenyCommandWords(cmd); len(words) > 0 && toolDenyBase(words[0]) == "pgrep" {
-				pgrepSub = true
-				return
+		for j := from; j < len(p.cmds) && !(pgrepSub && psSub); j++ {
+			words := toolDenyCommandWords(p.cmds[j])
+			if len(words) == 0 {
+				continue
 			}
+			pgrepSub = pgrepSub || toolDenyBase(words[0]) == "pgrep"
+			psSub = psSub || p.psFilters[j]
 		}
 	}
 	for pos < len(s) {

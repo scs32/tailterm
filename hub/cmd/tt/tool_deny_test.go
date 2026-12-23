@@ -2016,6 +2016,16 @@ var toolDenyRefused = []string{
 	`kill $(pgrep -P $$ sleep)`,
 	`kill "$(pgrep -u 501 node)"`,
 	"kill `pgrep -P $$ sleep`",
+	// wi_24d427e326911404: builtin kill, loops over a pgrep and kills of a
+	// filtered ps listing.
+	`builtin kill -9 -1`,
+	`builtin kill -- -1`,
+	`builtin kill $(pgrep x)`,
+	`for p in $(pgrep node); do kill $p; done`,
+	`pgrep node | while read p; do kill $p; done`,
+	`kill $(ps aux | grep node | awk '{print $2}')`,
+	`kill $(ps -ax | sed -n 's/ node$//p')`,
+	`for p in $(ps aux | grep node | awk '{print $2}'); do kill $p; done`,
 }
 
 // Safe forms and near misses: a PID from $!, a HUP to one PID, a process
@@ -2032,6 +2042,17 @@ var toolDenyAllowed = []string{
 	`kill $(cat /tmp/job.pid)`,
 	`pgrep -f node; kill 12345`,
 	`kill -0 $(pgrep -f node)`,
+	// wi_24d427e326911404: one PID, loops over recorded PIDs or a PID file,
+	// a pgrep that only prints, and substitutions that filter no ps listing.
+	`builtin kill 12345`,
+	`for p in 101 102; do kill $p; done`,
+	`for p in $(cat job.pid); do kill $p; done`,
+	`while read p; do kill $p; done < job.pid`,
+	`for p in $(pgrep node); do echo $p; done`,
+	`pgrep node | while read p; do echo $p; done`,
+	`kill $(cat job.pid)`,
+	`kill $(ps -o pid= -p 123)`,
+	`kill $(lsof -ti :5173)`,
 }
 
 // requireToolDenyReason checks a refusal's stderr: the rule and all four
@@ -2099,6 +2120,84 @@ func TestToolDenyRefuseClassify(t *testing.T) {
 	} {
 		if m := toolDenyClassify(command); !toolDenyRefuses(m) {
 			t.Errorf("%q: matches %s; want host-pkill", command, denyRuleNames(m))
+		}
+	}
+}
+
+// wi_24d427e326911404 k1-k3: builtin kill, kills of a for or while read
+// loop's variable, and kills of a filtered ps listing. Text only, as above.
+func TestToolDenyRefuseLoops(t *testing.T) {
+	// The kind and the summary, fixed words only.
+	for command, want := range map[string][2]string{
+		`builtin kill -9 -1`:                                                  {"kill", "kill -9 -1"},
+		`builtin kill $(pgrep -f secret)`:                                     {"pgrep", "kill $(pgrep) (+1 args)"},
+		`for p in $(pgrep -f secret); do kill $p; done`:                       {"pgrep", "for $(pgrep) kill (+1 args)"},
+		"for p in `pgrep secret` 7; do kill -9 \"$p\"; done":                  {"pgrep", "for $(pgrep) kill (+2 args)"},
+		`pgrep -f secret | while read p; do kill $p; done`:                    {"pgrep", "pgrep -f | read kill (+1 args)"},
+		`kill $(ps aux | grep secret | awk '{print $2}')`:                     {"ps", "kill $(ps) (+1 args)"},
+		`kill -9 "$(ps -ef | grep -v grep | grep secret | awk '{print $2}')"`: {"ps", "kill $(ps) (+2 args)"},
+		`for p in $(ps aux | awk '/secret/ {print $2}'); do kill $p; done`:    {"ps", "for $(ps) kill (+1 args)"},
+	} {
+		m := toolDenyClassify(command)
+		if len(m) != 1 || m[0].rule != toolDenyHostPkill || m[0].kind != want[0] || strings.Join(m[0].parts, " ") != want[1] {
+			t.Errorf("%q: matches %+v; want host-pkill %s %q", command, m, want[0], want[1])
+		}
+	}
+	for _, command := range []string{
+		// builtin before any wrapper, and wrappers before builtin.
+		`builtin command kill -9 -1`,
+		`sudo builtin kill -s KILL -1`,
+		// Any pgrep feeds the loop, narrowed or not, as in a substitution.
+		`for p in $(pgrep -P $$ sleep); do kill $p; done`,
+		`pgrep -P $$ sleep | while read p; do kill $p; done`,
+		// Every way the loop variable reaches the kill.
+		`for pid in $(pgrep node); do kill -TERM "$pid"; done`,
+		`for pid in $(pgrep node); do kill ${pid}; done`,
+		`for pid in $(pgrep node); do sleep 1; kill -9 x${pid}; done`,
+		"for p in $(pgrep node)\ndo\n  kill $p\ndone",
+		`for p in "$(pgrep node)"; do builtin kill $p; done`,
+		`pgrep node | while IFS= read -r pid; do kill "$pid"; done`,
+		`pgrep node | while read -r -t 5 pid; do kill $pid; done`,
+		`pgrep node | while read; do kill $REPLY; done`,
+		`pgrep node | while read -a pids; do kill "${pids[@]}"; done`,
+		`pgrep -l node | while read pid name; do kill $pid; done`,
+		`pgrep node | until ! read p; do kill $p; done`,
+		// A ps filter however deep in the substitution and the pipeline.
+		`kill $(ps aux | sort | grep node | cut -c10-15)`,
+		`kill $(echo $(ps -A | egrep node | awk '{print $1}'))`,
+		`kill $(/bin/ps aux | /usr/bin/grep node | awk '{print $2}')`,
+		// Inside a shell or an eval.
+		`bash -c 'for p in $(pgrep x); do kill $p; done'`,
+		`eval 'pgrep x | while read p; do kill $p; done'`,
+		`sh -c "kill \$(ps aux | grep x | awk '{print \$2}')"`,
+	} {
+		if m := toolDenyClassify(command); !toolDenyRefuses(m) {
+			t.Errorf("%q: matches %s; want host-pkill", command, denyRuleNames(m))
+		}
+	}
+	for _, command := range []string{
+		`builtin echo kill -9 -1`,
+		`builtin kill -0 $(pgrep x)`,
+		// A different variable from the loop's.
+		`for p in $(pgrep node); do kill $pid; done`,
+		`for p in $(pgrep node); do echo $p; kill $q; done`,
+		// The probe, and a loop whose list is not from pgrep or a filtered ps.
+		`for p in $(pgrep node); do kill -0 $p; done`,
+		`pgrep node | while read p; do kill -0 $p; done`,
+		`for p in $(cat /tmp/pids) $(lsof -ti :5173); do kill $p; done`,
+		`for p in $(ps -o pid= -p 123); do kill $p; done`,
+		`for p; do kill $p; done`,
+		// A read fed by something else, and a ps that no filter reads.
+		`cat job.pid | while read p; do kill $p; done`,
+		`ps aux | grep node; kill 12345`,
+		`kill $(ps -o pid= -p 123 | head -1)`,
+		`kill $(grep -h node job.pid)`,
+		// Quoted text is not a loop or a substitution.
+		`echo 'for p in $(pgrep x); do kill $p; done'`,
+		`kill '$(ps aux | grep x)'`,
+	} {
+		if m := toolDenyClassify(command); toolDenyRefuses(m) || len(m) != 0 {
+			t.Errorf("%q: matches %s; want none", command, denyRuleNames(m))
 		}
 	}
 }
