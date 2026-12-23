@@ -222,6 +222,14 @@ func TestTeamCloseCleansLocalWorkerBeforeLead(t *testing.T) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/v1/tasks/"+task.ID:
 			json.NewEncoder(w).Encode(api.TaskDetail{Task: task, Agents: agents})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/v1/tasks/"+task.ID+"/agents/"):
+			for i := range agents {
+				if r.URL.Path == "/v1/tasks/"+task.ID+"/agents/"+agents[i].ID {
+					json.NewEncoder(w).Encode(agents[i])
+					return
+				}
+			}
+			http.Error(w, "unknown agent", 404)
 		case r.Method == "POST" && r.URL.Path == "/v1/tasks/"+task.ID+"/team-close":
 			for i := range agents {
 				agents[i].Status = api.AgentClosed

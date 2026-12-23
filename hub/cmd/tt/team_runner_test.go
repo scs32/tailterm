@@ -5495,7 +5495,7 @@ func TestTeamRunnerRealSpawnRestoreFaultClosesAndRelaunches(t *testing.T) {
 }
 
 // Review #44244 b1: the real member cleanup, not a stub. The member's owned
-// tmux session (isolated socket) names the fault hub, whose first task read
+// tmux session (isolated socket) names the fault hub, whose first agent read
 // during cleanup gets no answer. The entry stays running, no cleanup is tried
 // inside the 15 s backoff, and the next try stops the session, saves the
 // receipt and finishes the entry.
@@ -5535,7 +5535,7 @@ func TestTeamRunnerCloseoutRealCleanupTimeoutRetries(t *testing.T) {
 	if _, err := startupTmux(ctx, "new-session", "-d", "-s", "correction-lead-0", "-e", "TAILTERM_HUB="+hub.e.hub, "-e", "TAILTERM_TASK="+f.task.ID, "-e", "TAILTERM_AGENT="+lead.ID, "-e", "TAILTERM_RUN="+lead.RunID, "sleep 300"); err != nil {
 		t.Fatal(err)
 	}
-	stall := hub.unanswered(func(r *http.Request) bool { return r.Method == "GET" && r.URL.Path == "/v1/tasks/"+f.task.ID }, false)
+	stall := hub.unanswered(func(r *http.Request) bool { return r.Method == "GET" && r.URL.Path == "/v1/tasks/"+f.task.ID+"/agents/"+lead.ID }, false)
 	tick := func(at time.Duration, wantCalls int32, wantState string) {
 		t.Helper()
 		now = start.Add(at)
@@ -5552,7 +5552,7 @@ func TestTeamRunnerCloseoutRealCleanupTimeoutRetries(t *testing.T) {
 	}
 	tick(0, 1, "running")
 	if !hub.fired(stall) {
-		t.Fatal("the cleanup's task read was not stalled")
+		t.Fatal("the cleanup's agent read was not stalled")
 	}
 	if _, err := startupTmux(ctx, "has-session", "-t", "=correction-lead-0"); err != nil {
 		t.Fatal("the faulted cleanup stopped the session")
