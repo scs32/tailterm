@@ -62,9 +62,13 @@ test("T2 a rollback that comes up late is restored, and a failed rollback still 
   const silent=readyAdapter(target,{rollback:EXIT1,program:[process.execPath,"-e","process.exit(3)"]});assert.equal(await silent.rollback(target),false);assert.equal(silent.probeWait(target,"rollback"),undefined);
   await assert.rejects(readyAdapter(target,{rollback:EXIT1}).rollback(target),/Host operation failed/);
  }
- // TailOS keeps its own path: a failed rollback program still throws and no probe runs.
+ // TailOS keeps its own path: after a failed rollback program the probe never
+ // runs (its first match would not prove the previous build held); TailOS is
+ // read for the whole window instead (s5, tests/release-runner-2.test.js),
+ // and with no --expect-commit to compare nothing is read and it is not restored.
  const tailos=readyAdapter("tailos",{rollback:{restored:true,databaseWritesPreserved:true,lastCommit:"c".repeat(40),waitedMs:0},program:[process.execPath,"-e","process.exit(3)"]});
- await assert.rejects(tailos.rollback("tailos"),/Host operation failed/);assert.equal(tailos.ran.length,1);assert.equal(tailos.probeWait("tailos","rollback"),undefined);
+ let reads=0;tailos.probeDeps={...tailos.probeDeps,fetchJSON:async()=>{reads++;return {commit:"c".repeat(40)};}};
+ assert.equal(await tailos.rollback("tailos"),false);assert.equal(tailos.ran.length,1);assert.equal(reads,0);assert.equal(tailos.probeWait("tailos","rollback"),undefined);
 });
 test("T3 a hub that ends not ready journals its capture on the effect and keeps it out of the receipt and escalation",async()=>{
  const p=readyRelease(READY_DOWN);await assert.rejects(runRelease(p.c,p.a),/failed/);
@@ -1437,4 +1441,244 @@ test("code c5 draining and refused ids are unchanged and the generation survives
  for(const [value,expected] of [["4",4],["999999",999999],["0",1],["07",1],["abc",1],["1000000",1],[undefined,1]]){if(value===undefined)delete process.env.TAILTERM_RUNNER_REEXEC_GEN;else process.env.TAILTERM_RUNNER_REEXEC_GEN=value;assert.equal(runnerCodeGate().restartGeneration,expected,String(value));}
  delete process.env.TAILTERM_RUNNER_REEXEC_FROM;process.env.TAILTERM_RUNNER_REEXEC_GEN="4";assert.equal(runnerCodeGate().restartGeneration,4);
  delete process.env.TAILTERM_RUNNER_REEXEC_GEN;assert.equal(runnerCodeGate().restartGeneration,null);
+});
+
+// Cloudflare sign-in check (wi_0b52999b25bb119d s1-s4, s6). A fake pinned
+// wrangler (signInWrangler) and fake adapters only: no test runs the real
+// wrangler or npx, reads a login file or reaches Cloudflare, and every test
+// that spawns the fake points HOME at a temporary directory.
+import {SIGN_IN_REASONS,SIGN_IN_ARGS,CLOUDFLARE_SIGNIN_TIMEOUT_MS,signInVerdict,signInTimeout,signInCommand,receiptReason} from "../scripts/release-runner.mjs";
+import {SIGN_IN_EMAIL,SIGN_IN_ACCOUNT,SIGN_IN_BODIES,SIGN_IN_LISTING,signInWrangler,signInFixture,tempHome,batchJobs,batchFake,batchConfig} from "./release-runner-fixtures.mjs";
+const R1=SIGN_IN_REASONS.refused,R2=SIGN_IN_REASONS.unreachable,R3=SIGN_IN_REASONS.timeout;
+const leaks=text=>[SIGN_IN_EMAIL,SIGN_IN_ACCOUNT].filter(s=>text.includes(s));
+// A HostAdapter on a sign-in fixture, its checkout on the candidate commit.
+function signInHost(behaviour,extra={}){
+ const s=signInFixture(behaviour),commit=change(s.f,"client/a.js","a");git(s.f.cwd,"checkout","--quiet","--detach",commit);
+ const h=new HostAdapter({cwd:s.f.cwd,journalDirectory:s.w.dir,baselines:Object.fromEntries(["hub","bridge","mini","tailos"].map(t=>[t,s.f.base])),...extra},{id:"rel_fixture"}),cmds=[];
+ h.command=argv=>{cmds.push(argv);return "";};
+ return {...s,commit,h,cmds};
+}
+const failed=async(p)=>{try{await p;}catch(error){return error;}assert.fail("expected the check to refuse");};
+test("sign-in s2 the check runs the exact pinned read-only listing in the deployer checkout, with no TTY, and passes on exit 0",async t=>{
+ const home=tempHome(t),s=signInHost({stdout:SIGN_IN_LISTING,stderr:SIGN_IN_EMAIL+"\n"});
+ assert.equal(await s.h.cloudflareSignIn(s.commit),undefined);
+ const calls=s.w.calls();assert.equal(calls.length,1);
+ assert.equal(realpathSync(calls[0].script),realpathSync(join(s.f.cwd,"node_modules/.bin/wrangler")));
+ assert.deepEqual(calls[0].argv,["pages","deployment","list","--project-name","tailos","--json"]);assert.deepEqual(SIGN_IN_ARGS,calls[0].argv);
+ assert.equal(calls[0].cwd,realpathSync(s.f.cwd));assert.equal(calls[0].tty,false);assert.equal(calls[0].home,home);
+ assert.deepEqual(s.cmds,[],"no npm ci without a lockfile change, and the probe never goes through command()");
+ // Read-only: no write verb anywhere in the probe.
+ for(const verb of ["deploy","delete","create","upload","rollback","publish","secret"])assert.ok(!SIGN_IN_ARGS.includes(verb),verb);
+});
+test("sign-in s2 the method spawns the pinned binary itself: no command(), no npx and no other wrangler",()=>{
+ const source=readFileSync(RUNNER,"utf8"),start=source.indexOf("  async cloudflareSignIn(commit){"),body=source.slice(start,source.indexOf("\n  }\n",start));
+ assert.ok(start>0);assert.ok(!body.includes("this.command"));assert.ok(!body.includes("n"+"px"));assert.ok(body.includes("installWrangler(commit)"));assert.ok(body.includes("SIGN_IN_ARGS"));
+ const run=source.slice(source.indexOf("export function runSignInProbe("),source.indexOf("export function signInVerdict("));
+ assert.ok(run.includes('stdio: ["ignore", "pipe", "pipe"]'),"stdin is never a terminal");assert.ok(run.includes("detached: true"));assert.ok(run.includes('process.kill(-child.pid, "SIGKILL")'));
+ assert.equal(CLOUDFLARE_SIGNIN_TIMEOUT_MS,60000);assert.equal(signInTimeout({}),60000);assert.equal(signInTimeout({signIn:{timeoutMs:250}}),250);
+ for(const bad of [0,-1,1.5,"250",600001])assert.equal(signInTimeout({signIn:{timeoutMs:bad}}),60000,String(bad));
+});
+test("sign-in s2 an unpinned or missing install refuses without spawning anything",async t=>{
+ tempHome(t);
+ for(const over of [{installed:false},{installed:"4.144.0"},{pin:"^4.145.0"}]){
+  const s=signInFixture({stdout:SIGN_IN_LISTING}),commit=change(s.f,"client/a.js","a");git(s.f.cwd,"checkout","--quiet","--detach",commit);
+  rmSync(join(s.f.cwd,"node_modules"),{recursive:true,force:true});const w=signInWrangler(s.f.cwd,{stdout:SIGN_IN_LISTING},over);
+  const h=new HostAdapter({cwd:s.f.cwd,journalDirectory:w.dir,baselines:Object.fromEntries(["hub","bridge","mini","tailos"].map(t=>[t,s.f.base]))},{id:"rel_fixture"});h.command=()=>"";
+  const e=await failed(h.cloudflareSignIn(commit));assert.equal(failureReason(e),"Pinned wrangler not installed; run npm ci",JSON.stringify(over));assert.deepEqual(w.calls(),[],JSON.stringify(over));
+ }
+ // The checkout must be on the commit it checks.
+ const s=signInHost({});git(s.f.cwd,"checkout","--quiet","--detach",s.f.base);
+ assert.equal(failureReason(await failed(s.h.cloudflareSignIn(s.commit))),"Candidate build checkout mismatch");assert.deepEqual(s.w.calls(),[]);
+});
+test("sign-in s2 s3 a check past its time limit is killed with its whole process group and refused as timed out",async t=>{
+ tempHome(t);const s=signInHost({sleepMs:30000,grandchild:true,stderr:SIGN_IN_EMAIL},{signIn:{timeoutMs:400}});
+ const began=Date.now(),e=await failed(s.h.cloudflareSignIn(s.commit)),took=Date.now()-began;
+ assert.equal(failureReason(e),R3);assert.ok(took<10000,`ended after ${took} ms, well before the fake's 30 s`);
+ const grandchild=s.w.calls()[0].grandchild;assert.ok(Number.isSafeInteger(grandchild));
+ await until(()=>{try{process.kill(grandchild,0);return false;}catch{return true;}},"the grandchild is gone");
+ assert.deepEqual(leaks(JSON.stringify(failureDetail(e))+e.message),[]);
+});
+test("sign-in s3 s6 each wrangler 4.145.0 failure gets its fixed reason, and no output reaches the error",async t=>{
+ tempHome(t);
+ const cases=[["expired",R1],["refreshRejected",R1],["apiAuth",R1],["unreachable",R2],["fetchFailed",R2],["other","Cloudflare sign-in check failed (exit 1)"]];
+ for(const [body,reason] of cases){
+  const s=signInHost({exit:1,stdout:SIGN_IN_ACCOUNT+" "+SIGN_IN_EMAIL+"\n",stderr:SIGN_IN_BODIES[body]+SIGN_IN_EMAIL+"\n"});
+  const e=await failed(s.h.cloudflareSignIn(s.commit));
+  assert.equal(failureReason(e),reason,body);assert.deepEqual(failureDetail(e),{text:reason},body);assert.equal(e.message,reason,body);
+  assert.deepEqual(Object.keys(e).sort(),["releaseReason"],body+": nothing else rides on the error");
+ }
+ // The refresh-unreachable body also says "expired": it is still R2, never a sign-in instruction.
+ assert.ok(SIGN_IN_BODIES.unreachable.includes("expired"));
+ assert.equal(signInVerdict({started:true,status:1,output:SIGN_IN_BODIES.unreachable}),R2);
+ assert.equal(signInVerdict({started:true,status:0,output:SIGN_IN_BODIES.expired}),null,"exit 0 passes");
+ assert.equal(signInVerdict({started:false,status:null,output:""}),"Cloudflare sign-in check failed (not started)");
+ assert.equal(signInVerdict({started:true,status:null,signal:"SIGSEGV",output:""}),"Cloudflare sign-in check failed (signal SIGSEGV)");
+ assert.equal(signInVerdict({started:true,status:null,signal:"bad\nsignal",output:""}),"Cloudflare sign-in check failed (signal unknown)");
+ assert.equal(signInVerdict({timedOut:true,started:true,status:0,output:""}),R3);
+ assert.notEqual(R1,R2);assert.notEqual(R1,R3);assert.notEqual(R2,R3);
+});
+test("sign-in s4 the refused-sign-in notice says the host's sign-in expired, nothing was published, and the exact sign-in command",async()=>{
+ const notice=async(cwd,reason)=>{const calls=[],h=new HostAdapter({cwd,journalDirectory:cwd},{id:"rel_fixture"});h.command=argv=>{calls.push(argv);return "";};await h.escalate({jobId:"rel_fixture",outcome:"refused",reason});return calls[0][calls[0].indexOf("--text")+1];};
+ const cwd=mkdtempSync(join(tmpdir(),"release-signin-notice-")),text=await notice(cwd,R1);
+ assert.match(text,/Cloudflare sign-in on this host has expired/);assert.match(text,/nothing was published/);
+ assert.ok(text.includes(`cd ${cwd} && node_modules/.bin/wrangler login`),text);assert.ok(text.includes(`Reason: ${R1}.`));
+ for(const unsafe of ["/tmp/with space","relative/checkout","/tmp/x;rm -rf ~",""]){
+  const fallback=await notice(unsafe,R1);assert.ok(!fallback.includes("cd "),unsafe);assert.match(fallback,/node_modules\/\.bin\/wrangler login, run in the deployer checkout named by the deploy config's cwd/);
+ }
+ assert.equal(signInCommand("/Users/x/projects/tailterm-deploy"),"cd /Users/x/projects/tailterm-deploy && node_modules/.bin/wrangler login");
+ for(const other of [R2,R3,"Cloudflare sign-in check failed (exit 1)"]){const t=await notice(cwd,other);assert.doesNotMatch(t,/sign-in on this host has expired/);assert.doesNotMatch(t,/wrangler login/);assert.ok(t.includes(`Reason: ${other}.`));}
+ // The reasons pass the receipt's word filter and the reason pattern unchanged.
+ for(const r of [R1,R2,R3,"Cloudflare sign-in check failed (exit 1)","Cloudflare sign-in check failed (not started)"]){assert.equal(receiptReason(r),r);assert.equal(failureReason(releaseError(r)),r);}
+});
+
+// Runner level: a fake adapter counts the checks against the call order.
+function signInRun(files=[["client/a.js","a"]],{max=1,fail={},verify,moved}={}){
+ const b=batchJobs(files,moved?{moved}:undefined),a=batchFake(b.lead),c=batchConfig(b,max);let n=0;
+ a.refusals=[];a.escalations=[];a.checked=[];
+ a.releaseTools=async()=>{a.calls.push("releaseTools");};
+ a.cloudflareSignIn=async commit=>{n++;a.calls.push("sign-in");a.checked.push(commit);assert.equal(git(b.f.cwd,"rev-parse","HEAD"),commit,"the checkout is on the commit checked");if(fail[n])throw releaseError(fail[n]);};
+ a.refuse=async r=>{a.refusals.push(r);a.calls.push("refuse");};a.escalate=async d=>{a.escalations.push(d);a.calls.push("escalate");};
+ if(verify)a.verifyIntegrated=async j=>{a.calls.push("verify");a.verifies.push(j);return verify(a.verifies.length);};
+ return {b,a,c,tip:git(b.f.cwd,"rev-parse","refs/heads/tasks-hub"),origin:remoteHead(b.f)};
+}
+const signInJournal=c=>JSON.parse(readFileSync(c.journalPath,"utf8"));
+function refusedAtSignIn(r,reason){
+ const journal=signInJournal(r.c);
+ assert.equal(git(r.b.f.cwd,"rev-parse","refs/heads/tasks-hub"),r.tip,"tasks-hub unchanged");assert.equal(remoteHead(r.b.f),r.origin);
+ assert.equal(journal.phase,"refused");assert.deepEqual(journal.effects,[]);assert.notEqual(journal.published,true);assert.notEqual(journal.mergedSent,true);
+ assert.deepEqual(journal.failure,{step:"sign-in",target:"tailos",reason});assert.equal(journal.refusalReason,reason);
+ assert.deepEqual(r.a.refusals,[{step:"sign-in",target:"tailos",reason}]);
+ assert.deepEqual(r.a.escalations,[{jobId:r.b.lead.id,outcome:"refused",reason}]);
+ assert.ok(!r.a.calls.includes("merged"));assert.ok(!r.a.calls.some(x=>String(x).startsWith("deploy:")));
+ return journal;
+}
+test("sign-in s1 a TailOS job is checked after selection and before its matrix, and again after the install directly before publication",async()=>{
+ const r=signInRun();const receipt=await runRelease(r.c,r.a);assert.equal(receipt.outcome,"released");
+ assert.deepEqual(r.a.calls,["sign-in","verify","releaseTools","sign-in","merged","deploy:tailos","finish"]);
+ const integrated=git(r.b.f.cwd,"rev-parse","refs/heads/tasks-hub");assert.deepEqual(r.a.checked,[integrated,integrated]);assert.equal(signInJournal(r.c).signInChecked,integrated);
+});
+test("sign-in s1 a job whose selection has no TailOS never runs the check",async()=>{
+ const f=fixture();mkdirSync(join(f.cwd,"hub/cmd/tt"),{recursive:true});const j=job(f,change(f,"hub/cmd/tt/x.go","x")),a=fake(),c=config(f,j);let checks=0;
+ a.cloudflareSignIn=async()=>{checks++;};a.releaseTools=async()=>{a.calls.push("releaseTools");};
+ const receipt=await runRelease(c,a);assert.equal(receipt.outcome,"released");assert.equal(checks,0);assert.deepEqual(a.calls,["merged","deploy:mini","finish"]);
+ assert.equal(signInJournal(c).signInChecked,undefined);
+});
+test("sign-in s3 a refused first check refuses the job unpublished and starts no matrix",async()=>{
+ const r=signInRun([["client/a.js","a"]],{fail:{1:R1}});await assert.rejects(runRelease(r.c,r.a),/Release refused before publication/);
+ assert.deepEqual(r.a.calls,["sign-in","refuse","escalate"]);assert.equal(r.a.verifies.length,0);
+ assert.equal(refusedAtSignIn(r,R1).signInChecked,undefined);
+});
+test("sign-in s3 a check refused between the matrix and publication refuses the job unpublished",async()=>{
+ const r=signInRun([["client/a.js","a"]],{fail:{2:R1}});await assert.rejects(runRelease(r.c,r.a),/Release refused before publication/);
+ assert.deepEqual(r.a.calls,["sign-in","verify","releaseTools","sign-in","refuse","escalate"]);refusedAtSignIn(r,R1);
+});
+test("sign-in s3 an unreachable or timed-out check publishes nothing and is refused with its own reason",async()=>{
+ for(const [at,reason] of [[1,R2],[1,R3],[2,R2],[2,R3]]){
+  const r=signInRun([["client/a.js","a"]],{fail:{[at]:reason}});await assert.rejects(runRelease(r.c,r.a),/Release refused before publication/);
+  refusedAtSignIn(r,reason);assert.notEqual(reason,R1);
+ }
+});
+test("sign-in s1 a TailOS batch is checked once before its single matrix run and again before publication",async()=>{
+ const ok=signInRun([["client/a.js","a"],["client/b.js","b"],["client/c.js","c"]],{max:3});
+ assert.equal((await runRelease(ok.c,ok.a)).outcome,"released");
+ assert.deepEqual(ok.a.calls,["batch-open","batch-add:tqe_b1","batch-add:tqe_b2","batch-add:tqe_b3","sign-in","verify","releaseTools","sign-in","merged","deploy:tailos","finish"]);
+ assert.equal(ok.a.verifies.length,1);assert.deepEqual(ok.a.refusals,[]);
+});
+// s3 (r2): a failed check drops the batch through the fallback; only a job
+// whose own release selects TailOS is refused, once. tasks-hub moves by a
+// Mini path here, so a job's own selection is TailOS only when it changes
+// a TailOS path itself.
+const MOVED="hub/cmd/tt/moved.go";
+const MINI_LEAD=[["hub/cmd/tt/x.go","x"],["client/b.js","b"]],TAILOS_LEAD=[["client/a.js","a"],["hub/cmd/tt/y.go","y"]];
+const OPS2=["batch-open","batch-add:tqe_b1","batch-add:tqe_b2"];
+function droppedForSignIn(r,reason){
+ const journal=signInJournal(r.c);
+ assert.deepEqual(journal.batchFallback,{batchId:journal.batchFallback.batchId,reason:"batch-sign-in-failed",detail:reason,members:["rel_b2"],status:"done"});
+ assert.deepEqual(r.c.solo,["rel_b2"],"the member returns marked to release alone");assert.equal(journal.batch,null);
+ return journal;
+}
+test("sign-in s3 a Mini-only lead whose TailOS member fails the first check releases alone and is not refused",async()=>{
+ for(const reason of [R1,R2,R3]){
+  const r=signInRun(MINI_LEAD,{max:2,fail:{1:reason},moved:MOVED});const receipt=await runRelease(r.c,r.a);
+  assert.equal(receipt.outcome,"released",reason);assert.deepEqual(receipt.targets.map(t=>t.target),["mini"]);
+  assert.deepEqual(r.a.calls,[...OPS2,"sign-in","batch-drop","verify","merged","deploy:mini","finish"],reason);
+  assert.equal(r.a.verifies.length,1,"no batch matrix ran; one run of the lead alone");assert.equal(r.a.verifies[0].integratedCommit,signInJournal(r.c).integrated);
+  assert.deepEqual(r.a.refusals,[]);assert.deepEqual(r.a.escalations,[]);droppedForSignIn(r,reason);
+ }
+});
+test("sign-in s3 a Mini-only lead whose batch fails the second check releases alone and is not refused",async()=>{
+ const r=signInRun(MINI_LEAD,{max:2,fail:{2:R1},moved:MOVED});const receipt=await runRelease(r.c,r.a);
+ assert.equal(receipt.outcome,"released");assert.deepEqual(receipt.targets.map(t=>t.target),["mini"]);
+ assert.deepEqual(r.a.calls,[...OPS2,"sign-in","verify","releaseTools","sign-in","batch-drop","verify","merged","deploy:mini","finish"]);
+ assert.equal(r.a.verifies.length,2,"the batch run, then the lead's own");assert.deepEqual(r.a.refusals,[]);droppedForSignIn(r,R1);
+ // Published once, as the lead alone.
+ const lead=git(r.b.f.cwd,"rev-parse","refs/heads/tasks-hub");assert.deepEqual(git(r.b.f.cwd,"diff","--name-only",r.tip,lead).split("\n"),["hub/cmd/tt/x.go"]);
+});
+test("sign-in s3 a TailOS lead is refused once after the drop, and its Mini-only member later releases alone",async()=>{
+ const r=signInRun(TAILOS_LEAD,{max:2,fail:{1:R1,2:R1},moved:MOVED});
+ await assert.rejects(runRelease(r.c,r.a),/Release refused before publication/);
+ assert.deepEqual(r.a.calls,[...OPS2,"sign-in","batch-drop","sign-in","refuse","escalate"],"checked again alone, refused once");
+ droppedForSignIn(r,R1);refusedAtSignIn(r,R1);
+ // The member, claimed later on its own, needs no sign-in check and releases.
+ const member={...r.b.members[0],state:"claimed",generation:2,agentId:"agt_fixture",runId:"run_fixture"},m=batchFake(member),mc={...batchConfig(r.b,1),job:member};
+ mc.journalPath=join(mc.home,member.id+".json");let checks=0;m.cloudflareSignIn=async()=>{checks++;};m.releaseTools=async()=>{m.calls.push("releaseTools");};
+ const receipt=await runRelease(mc,m);assert.equal(receipt.outcome,"released");assert.equal(checks,0);
+ assert.deepEqual(m.calls,["verify","merged","deploy:mini","finish"]);assert.deepEqual(receipt.targets.map(t=>t.target),["mini"]);
+});
+test("sign-in s3 a batch whose drop the hub refuses refuses the lead with the check's reason",async()=>{
+ const b=batchJobs([["client/a.js","a"],["client/b.js","b"]]),a=batchFake(b.lead,{refuse:op=>op==="batch-drop"}),c=batchConfig(b,2);
+ const r={b,a,c,tip:git(b.f.cwd,"rev-parse","refs/heads/tasks-hub"),origin:remoteHead(b.f)};
+ a.refusals=[];a.escalations=[];a.cloudflareSignIn=async()=>{a.calls.push("sign-in");throw releaseError(R1);};
+ a.refuse=async x=>{a.refusals.push(x);a.calls.push("refuse");};a.escalate=async d=>{a.escalations.push(d);a.calls.push("escalate");};
+ await assert.rejects(runRelease(c,a),/Release refused before publication/);
+ assert.deepEqual(a.calls,[...OPS2,"sign-in","refuse","escalate"]);assert.ok(a.refused.includes("batch-drop"));assert.deepEqual(c.solo,[]);assert.equal(a.verifies.length,0);
+ assert.equal(signInJournal(c).batchFallback.status,"refused");refusedAtSignIn(r,R1);
+});
+test("sign-in s1 a resumed wait does not repeat the first check, but a resumed run always repeats the one before publication",async()=>{
+ // Resumed from waiting_matrix: two polls, three matrix reads, two checks.
+ const m=signInRun([["client/a.js","a"]],{verify:n=>n>1});
+ assert.equal((await runRelease(m.c,m.a)).outcome,"waiting_matrix");assert.deepEqual(m.a.calls,["sign-in","verify"]);
+ assert.equal((await runRelease(m.c,m.a)).outcome,"released");
+ assert.deepEqual(m.a.calls,["sign-in","verify","verify","releaseTools","sign-in","merged","deploy:tailos","finish"]);
+ // Resumed from waiting_inputs.
+ const i=signInRun();let inputs=0;i.a.verifyInputs=async()=>++inputs>1;
+ assert.equal((await runRelease(i.c,i.a)).outcome,"waiting_inputs");assert.deepEqual(i.a.calls,["sign-in","verify"]);
+ assert.equal((await runRelease(i.c,i.a)).outcome,"released");assert.equal(i.a.calls.filter(x=>x==="sign-in").length,2);
+ assert.deepEqual(i.a.calls.slice(-5),["releaseTools","sign-in","merged","deploy:tailos","finish"]);
+ // A refused check on the resumed run refuses it unpublished.
+ const f=signInRun([["client/a.js","a"]],{verify:n=>n>1,fail:{2:R1}});
+ assert.equal((await runRelease(f.c,f.a)).outcome,"waiting_matrix");await assert.rejects(runRelease(f.c,f.a),/Release refused before publication/);
+ assert.deepEqual(f.a.calls,["sign-in","verify","verify","releaseTools","sign-in","refuse","escalate"]);refusedAtSignIn(f,R1);
+});
+test("sign-in s2 s6 the account's email and names reach no journal, receipt, refusal, notice or failure detail, signed in or refused",async t=>{
+ tempHome(t);
+ const run=async behaviour=>{
+  const s=signInFixture(behaviour),j=job(s.f,change(s.f,"client/a.js","a")),a=fake(),c=config(s.f,j),argv=[];let receipt=null;const refusals=[];
+  const host=new HostAdapter({cwd:s.f.cwd,journalDirectory:dirname(c.journalPath),baselines:c.baselines},{...j});
+  const notices=new HostAdapter({cwd:s.f.cwd,journalDirectory:dirname(c.journalPath)},{...j});notices.command=x=>{argv.push(x);return "";};
+  a.cloudflareSignIn=commit=>host.cloudflareSignIn(commit);a.escalate=d=>notices.escalate(d);a.refuse=async r=>{refusals.push(r);};a.finish=async r=>{receipt=r;};
+  let error=null;try{await runRelease(c,a);}catch(e){error=e;}
+  const files=readdirSync(dirname(c.journalPath)).map(n=>readFileSync(join(dirname(c.journalPath),n),"utf8")).join("\n");
+  return {s,error,receipt,refusals,argv,files,journal:signInJournal(c),all:[files,JSON.stringify(receipt),JSON.stringify(refusals),JSON.stringify(argv),String(error?.message)].join("\n")};
+ };
+ const pass=await run({stdout:SIGN_IN_LISTING,stderr:SIGN_IN_EMAIL+" "+SIGN_IN_ACCOUNT+"\n"});
+ assert.equal(pass.error,null);assert.equal(pass.receipt.outcome,"released");assert.equal(pass.s.w.calls().length,2,"both checks ran the fake");assert.deepEqual(leaks(pass.all),[]);
+ const refused=await run({exit:1,stdout:SIGN_IN_LISTING,stderr:SIGN_IN_BODIES.expired+SIGN_IN_EMAIL+" "+SIGN_IN_ACCOUNT+"\n"});
+ assert.match(String(refused.error?.message),/Release refused before publication/);assert.equal(refused.s.w.calls().length,1);
+ assert.equal(refused.journal.refusalReason,R1);assert.deepEqual(refused.journal.failureDetail,{text:R1});assert.deepEqual(refused.refusals,[{step:"sign-in",target:"tailos",reason:R1}]);
+ assert.equal(refused.argv.length,1);assert.match(refused.argv[0][refused.argv[0].indexOf("--text")+1],/Cloudflare sign-in on this host has expired/);
+ assert.deepEqual(leaks(refused.all),[]);
+});
+test("sign-in s6 no sign-in test names a real login file or npx",()=>{
+ const own=readFileSync(new URL(import.meta.url),"utf8"),from=own.indexOf("// Cloudflare sign-in check (wi_0b52999b25bb119d"),tests=own.slice(from);
+ const fixtures=readFileSync(new URL("./release-runner-fixtures.mjs",import.meta.url),"utf8"),fake=fixtures.slice(fixtures.indexOf("// Cloudflare sign-in check (wi_0b52999b25bb119d"));
+ assert.ok(from>0);
+ // Spelled in pieces so this test does not match itself.
+ const banned=[".wran"+"gler/con"+"fig","Prefer"+"ences/.wran"+"gler","default"+".toml",'"n'+'px"',"'n"+"px'"];
+ for(const text of [tests,fake])for(const b of banned)assert.ok(!text.includes(b),b);
+});
+test("sign-in g1 the sign-in reasons are fixed tags",()=>{
+ const source=readFileSync(RUNNER,"utf8");
+ for(const r of Object.values(SIGN_IN_REASONS)){assert.ok(source.includes(JSON.stringify(r)),r);assert.equal(failureReason(releaseError(r)),r);}
+ assert.ok(source.includes("throw releaseError(verdict)"));
 });

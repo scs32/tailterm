@@ -176,7 +176,7 @@ Client, plus:
 | python3 | runs `scripts/deploy-truenas-hub.py` | preinstalled or `brew install python` | `apt install python3` | `python3` |
 | Node.js | `>=22.12.0` (vite for `build:static` and wrangler's `>=22.0.0`) | `brew install node` | NodeSource or nvm | `node >=22.12.0` |
 | wrangler | releases run the pinned devDependency `wrangler 4.145.0` (exact, in `package.json` and `package-lock.json`) from the deployer checkout's `node_modules/.bin/wrangler`, never npx (see the note below). With a readable deployer config, doctor reads `<cwd>/node_modules/wrangler/package.json` in the checkout the config's `cwd` names: ok when its version equals the exact `devDependencies.wrangler` pin in `<cwd>/package.json` and `<cwd>/node_modules/.bin/wrangler` exists, wrong version when it differs, missing when absent (fix: `npm ci in the deployer checkout`); its `engines.node` must admit the installed Node. It never runs npm, npx or wrangler. Without a deployer config, doctor falls back to PATH or npm's npx cache `~/.npm/_npx/*/node_modules/wrangler` (highest version) and marks the line `not what releases use` | `npm ci` in the deployer checkout | same | `wrangler`: the deployer checkout's pinned copy, or with no deployer config PATH or the npx cache (`not what releases use`) |
-| wrangler credential | `CLOUDFLARE_API_TOKEN` set, or the OAuth file with an `oauth_token` that is unexpired or has a `refresh_token` | `npx wrangler login` | same | `wrangler credential` |
+| wrangler credential | `CLOUDFLARE_API_TOKEN` set, or the OAuth file with an `oauth_token` that is unexpired or has a `refresh_token`. This is an offline presence check: `present (refreshable), not verified online` does not prove the sign-in works. A release that selects TailOS checks it online before its matrix and again before publication (see the note below); sign in for releases with `cd <deployer checkout> && node_modules/.bin/wrangler login` | `npx wrangler login` | same | `wrangler credential` |
 | SSH route | `Host truenas` with `HostName` in `~/.ssh/config` (the `truenas-ssh` route in `scripts/deploy-truenas-hub.py`) | edit `~/.ssh/config` | same | `ssh route truenas` |
 | Container runtime | apple/container: `container` on PATH (or the deployer config's optional `rehearsal.runtime` path) with its service running (`container system status` exits 0), and the image `gcr.io/distroless/static-debian12:nonroot` pulled or pullable. Checked at 1.1.0 (`scripts/release-runner.mjs` `rehearse`) | `brew install container`, then `container system start` | none supported yet: a Linux release host cannot release a schema change | none |
 | Deployer config | `--deploy-config PATH`: readable JSON, not group/other readable, `version` 1, `enabled` true, non-empty `cwd` and `journalDirectory`, and 40-character `baselines.hub`, `bridge`, `mini`, `tailos` (`scripts/release-runner.mjs` `serveDeployment` and `readBaselines`) | provided by the owner | same | `deploy config`, `deploy config private`, `deploy config <field>` |
@@ -209,6 +209,21 @@ Notes:
   ("refreshable") because wrangler refreshes it on use; otherwise the Mini
   would fail an hour after every deploy. Presence is checked, never validity
   online.
+- Doctor's `present (refreshable), not verified online` does not prove the
+  sign-in works: Cloudflare can refuse the refresh. That happened on
+  2026-12-22 (release rel_d1dab044711ce5cc), after the hub, bridge and Mini
+  were live (wi_0b52999b25bb119d). The release runner now proves it online.
+  When a job or batch selects TailOS it runs the pinned
+  `<checkout>/node_modules/.bin/wrangler pages deployment list --project-name tailos --json`
+  in the deployer checkout. It runs once after target selection and before the
+  integrated matrix, and again directly before publication. The check is
+  read-only on Cloudflare, has a 60 s limit, and its output (which can name the
+  account's email and accounts) goes to no notice, receipt or journal. If it
+  fails, the job is refused unpublished at step `sign-in`
+  (docs/project-deployment.md). For an expired or refused sign-in the
+  notice names the command. Sign in again on the deployer host, in an interactive
+  terminal, with `cd <deployer checkout> && node_modules/.bin/wrangler login`,
+  then ask the handler to requeue the job. The sign-in is the owner's.
 - The SSH check reads the config text only. It supports `Keyword args` and
   `Keyword=args`, case-insensitive keywords, `Include` (relative to `~/.ssh`,
   globs, cycles skipped, depth 16), and `Host` patterns with `*`, `?` and

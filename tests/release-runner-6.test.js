@@ -58,7 +58,7 @@ else process.exit(2);`);chmodSync(tt,0o755);
  const slept=[],sleep=cliRetry.sleep;cliRetry.sleep=ms=>{slept.push(ms);};t.after(()=>{cliRetry.sleep=sleep;});
  const saved=()=>JSON.parse(readFileSync(jobPath,"utf8"));
  // A poll's adapter: the real CLI paths, with the target steps stubbed.
- const adapter=()=>Object.assign(new HostAdapter({cwd:f.cwd,tt,journalDirectory:home},saved()),{releaseTools:async()=>{},prepare:async()=>({release:"fixture-release",artifactSHA256:"b".repeat(64)}),deploy:async()=>{},check:async()=>true,rollback:async()=>true,retain:async()=>{},jobInputs:()=>({targets:{}})});
+ const adapter=()=>Object.assign(new HostAdapter({cwd:f.cwd,tt,journalDirectory:home},saved()),{releaseTools:async()=>{},cloudflareSignIn:async()=>{},prepare:async()=>({release:"fixture-release",artifactSHA256:"b".repeat(64)}),deploy:async()=>{},check:async()=>true,rollback:async()=>true,retain:async()=>{},jobInputs:()=>({targets:{}})});
  const calls=()=>existsSync(log)?readFileSync(log,"utf8").trim().split("\n").filter(Boolean).map(l=>JSON.parse(l)):[];
  const ops=name=>calls().filter(c=>c.op===name),journal=join(home,"rel_retry.json");
  const release=a=>runRelease({...config(f,claimed),journalPath:journal},a);

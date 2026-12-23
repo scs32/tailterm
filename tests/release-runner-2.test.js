@@ -1377,3 +1377,65 @@ test("p1 the provisioning command prints the prerequisites, or only the named re
  const r=execFileSync(process.execPath,["-e",`const r=require("child_process").spawnSync(process.execPath,${JSON.stringify([RUNNER,"--provision-prerequisites","--from",q.from])},{cwd:${JSON.stringify(q.cwd)},encoding:"utf8"});console.log(JSON.stringify({status:r.status,stdout:r.stdout,stderr:r.stderr}))`],{encoding:"utf8"});
  assert.deepEqual(JSON.parse(r),{status:1,stdout:"",stderr:"Missing matrix prerequisites: .build/go-modules.txt\n"});
 });
+
+// s5 (wi_0b52999b25bb119d): a TailOS rollback whose program failed counts as
+// restored only when TailOS is seen serving the previous commit through the
+// whole switch window. Fake release.json reads and a fake clock whose sleep
+// only advances time: no network and no real wait.
+import {fakeTailOS} from "./release-runner-fixtures.mjs";
+const PREV="a".repeat(40),NEXT="9".repeat(40),FAILED_PROGRAM=[process.execPath,"-e","process.exit(1)"];
+function heldRollback(responses,{probe=[process.execPath,"release-probe.mjs","rollback","tailos","--expect-commit",PREV],windowMs=9000}={}){
+ const home=mkdtempSync(join(tmpdir(),"tailos-held-")),a=new HostAdapter({cwd:home,journalDirectory:home,targets:{tailos:{url:"https://tailos.test/release.json",switchWindowMs:windowMs}}},{id:"rel_fixture"}),ran=[];
+ a.probeDeps=fakeTailOS(responses);a.artifacts.set("tailos",{commit:NEXT,rollbackSafe:true,rollbackProgram:FAILED_PROGRAM,rollbackProbe:probe});
+ a.command=argv=>{ran.push(argv);if(argv===FAILED_PROGRAM)throw releaseError("node exit 1");return JSON.stringify({restored:true,databaseWritesPreserved:true});};
+ return {a,ran,fetches:a.probeDeps.fetches};
+}
+test("s5 a failed TailOS rollback program is restored only when the previous commit is served through the whole window",async()=>{
+ const held=heldRollback([{commit:PREV}]);
+ assert.equal(await held.a.rollback("tailos"),true);assert.deepEqual(held.a.probeWait("tailos","rollback"),{lastCommit:PREV,waitedMs:9000});
+ assert.equal(held.fetches.length,4,"reads at 0, 3, 6 and 9 s");assert.deepEqual(held.ran,[FAILED_PROGRAM],"the probe that stops at its first match is not used");
+ assert.ok(held.fetches.every(f=>f.url==="https://tailos.test/release.json"));
+ // A window of 0 is one read.
+ const once=heldRollback([{commit:PREV}],{windowMs:0});assert.equal(await once.a.rollback("tailos"),true);assert.equal(once.fetches.length,1);
+ // The new build from the start.
+ const served=heldRollback([{commit:NEXT}]);assert.equal(await served.a.rollback("tailos"),false);
+ assert.deepEqual(served.a.probeWait("tailos","rollback"),{lastCommit:NEXT,waitedMs:0});assert.equal(served.fetches.length,1);
+ // A late switch to the new build inside the window.
+ const late=heldRollback([{commit:PREV},{commit:PREV},{commit:NEXT}]);assert.equal(await late.a.rollback("tailos"),false);
+ assert.deepEqual(late.a.probeWait("tailos","rollback"),{lastCommit:NEXT,waitedMs:6000});
+ // Unreadable: a failed read, or content with no 40-hex commit.
+ for(const bad of [[new Error("fetch")],[{commit:"not-a-commit"}],[{}],[{commit:PREV},new Error("fetch")]]){
+  const u=heldRollback(bad);assert.equal(await u.a.rollback("tailos"),false,JSON.stringify(bad));
+ }
+ const unread=heldRollback([new Error("fetch")]);await unread.a.rollback("tailos");assert.deepEqual(unread.a.probeWait("tailos","rollback"),{lastCommit:null,waitedMs:0});
+ // No valid previous commit: nothing is read.
+ for(const probe of [[process.execPath,"release-probe.mjs","rollback","tailos"],[process.execPath,"release-probe.mjs","rollback","tailos","--expect-commit","abc"],[process.execPath,"release-probe.mjs","rollback","tailos","--expect-commit"]]){
+  const n=heldRollback([{commit:PREV}],{probe});assert.equal(await n.a.rollback("tailos"),false);assert.equal(n.fetches.length,0);assert.equal(n.a.probeWait("tailos","rollback"),undefined);
+ }
+ // A rollback program that succeeds keeps the probe as before.
+ const ok=heldRollback([{commit:PREV}]);ok.a.artifacts.get("tailos").rollbackProgram=[process.execPath,"-e","0"];
+ assert.equal(await ok.a.rollback("tailos"),true);assert.equal(ok.ran.length,2);assert.equal(ok.fetches.length,0);
+});
+test("s5 a TailOS deploy and rollback program that both fail, with the previous build still served, is recorded restored and not still running the release",async()=>{
+ const run=async responses=>{
+  const f=fixture(),j=job(f,change(f,"client/a.js","a")),a=fake(),c=config(f,j),h=heldRollback(responses);let receipt,escalation;
+  a.deploy=async t=>{a.calls.push("deploy:"+t);throw releaseError("TailOS deployment identity unconfirmed");};
+  a.rollback=t=>{a.calls.push("rollback:"+t);return h.a.rollback(t);};a.probeWait=(t,k)=>h.a.probeWait(t,k);
+  a.escalate=async d=>{escalation=d;a.calls.push("escalate");};a.finish=async r=>{receipt=r;a.calls.push("finish");};
+  await assert.rejects(runRelease(c,a),/inspect saved journal/);
+  const calls=[],notices=new HostAdapter({cwd:f.cwd,journalDirectory:f.cwd},{id:"rel_fixture"});notices.command=argv=>{calls.push(argv);return "";};
+  await notices.escalate(escalation);
+  return {a,receipt,escalation,text:calls[0][calls[0].indexOf("--text")+1],journal:JSON.parse(readFileSync(c.journalPath,"utf8"))};
+ };
+ const kept=await run([{commit:PREV}]);
+ assert.deepEqual(kept.a.calls,["merged","deploy:tailos","rollback:tailos","escalate","bug","finish"]);
+ assert.equal(kept.receipt.outcome,"rolled_back");assert.deepEqual(kept.receipt.targets.map(t=>[t.target,t.outcome,t.rollback]),[["tailos","rolled_back","restored"]]);
+ assert.equal(kept.escalation.rollbackBlocked,undefined);assert.equal(kept.escalation.revert,"committed");assert.doesNotMatch(kept.text,/still runs the released code/);
+ assert.match(kept.text,new RegExp(`TailOS rollback probe last saw ${PREV} after 9 s`));assert.deepEqual(kept.journal.effects[0].rollbackCheck,{lastCommit:PREV,waitedMs:9000});
+ // Served the new build, or unreadable: blocked with today's text.
+ for(const responses of [[{commit:NEXT}],[new Error("fetch")]]){
+  const b=await run(responses);
+  assert.equal(b.receipt.outcome,"blocked");assert.deepEqual(b.receipt.targets.map(t=>[t.target,t.outcome,t.rollback]),[["tailos","failed","blocked"]]);
+  assert.equal(b.escalation.rollbackBlocked,true);assert.match(b.text,/still runs the released code/);
+ }
+});

@@ -516,7 +516,7 @@ else if(op==='finish'){const r=JSON.parse(fs.readFileSync(flag('--file'),'utf8')
 else process.exit(2);`);chmodSync(tt,0o755);
  const saved=()=>JSON.parse(readFileSync(jobPath,"utf8")),journal=join(home,"rel_stale.json");
  const endedRun=(job,current,dir)=>{writeFileSync(join(dir,"run.json"),JSON.stringify({version:1,state:"ended",reason:"receipt"}));writeFileSync(join(dir,"receipt.json"),JSON.stringify({environment:{},checks:[{exitCode:0}]}));return false;};
- const adapter=(over={})=>Object.assign(new HostAdapter({cwd:f.cwd,tt,journalDirectory:home},saved()),{releaseTools:async()=>{},prepare:async()=>({release:"fixture-release",artifactSHA256:"b".repeat(64)}),deploy:async()=>{},check:async()=>true,rollback:async()=>true,retain:async()=>{},jobInputs:()=>({targets:{}}),launchMatrixRun:endedRun},over);
+ const adapter=(over={})=>Object.assign(new HostAdapter({cwd:f.cwd,tt,journalDirectory:home},saved()),{releaseTools:async()=>{},cloudflareSignIn:async()=>{},prepare:async()=>({release:"fixture-release",artifactSHA256:"b".repeat(64)}),deploy:async()=>{},check:async()=>true,rollback:async()=>true,retain:async()=>{},jobInputs:()=>({targets:{}}),launchMatrixRun:endedRun},over);
  const calls=()=>existsSync(log)?readFileSync(log,"utf8").trim().split("\n").filter(Boolean).map(l=>JSON.parse(l)):[];
  return {f,commit,home,claimed,tip:git(f.cwd,"rev-parse","refs/heads/tasks-hub"),saved,adapter,calls,ops:name=>calls().filter(c=>c.op===name),journal:()=>JSON.parse(readFileSync(journal,"utf8")),waitFile:journal+".heartbeat-wait",
   refusing:(ops,stderr=STALE_409)=>writeFileSync(refusingPath,JSON.stringify(Object.fromEntries(ops.map(op=>[op,stderr])))),

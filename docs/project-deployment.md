@@ -2368,6 +2368,21 @@ The pinned rollback probe argv from `release-inputs.mjs` ends with `--config`
 and the deployer's config path for every target, so the automated TailOS
 rollback reads the same `url` and `switchWindowMs` as the live check.
 
+**A TailOS rollback whose program failed (wi_0b52999b25bb119d).** A failed
+TailOS deploy may have changed nothing. On 2026-12-22 the deploy and its
+rollback both failed on an expired Cloudflare sign-in, and TailOS still served
+the previous build. When the rollback program fails, the runner does not run
+the rollback probe, which stops at its first match. Instead it reads
+`release.json` itself, from the first read to the end of the switch window,
+every 3 s. TailOS is recorded `restored` (receipt target `rolled_back`) only
+if every read is the previous commit, the `--expect-commit` of the pinned
+rollback probe. The failure notice then does not say a target still runs the
+released code. A read of any other commit (the new build, including a late
+switch inside the window), a failed or unreadable read, or no valid
+`--expect-commit` leaves it `blocked` with the existing text. The last commit
+seen and the wait go into `rollbackCheck` as above. A rollback that never ran
+because the release fence was lost stays blocked.
+
 **Hub and bridge readiness window.** A TrueNAS app restart, and the hub's
 migrations on a large database, take longer than one read, so the hub and bridge
 live and rollback probes wait for the app. The mounted release, its hash and
@@ -2453,8 +2468,9 @@ is kept as step `select`, with no target (see "Effects on tasks-hub"). Every
 stage before publication is a step too (wi_57a3e40fb5d351cd): `fence` (the
 start fence check), `integrate` (integration, and a resumed batch
 declaration), `matrix` (the integrated matrix run, of a single job or a batch),
-`inputs` (the inputs check), `prepare` with target `tailos` (the release tools)
-and `publish` (the fence check and the `tasks-hub` update). The refuse carries
+`inputs` (the inputs check), `prepare` with target `tailos` (the release tools),
+`sign-in` with target `tailos` (the Cloudflare sign-in check, below) and
+`publish` (the fence check and the `tasks-hub` update). The refuse carries
 the step. `fence`, `matrix`, `inputs`, `publish` and a resumed `integrate` are
 journal steps only; the runner's progress reports keep their phases and steps.
 A released job's journal has no `failure`. A failed
@@ -2512,6 +2528,73 @@ installed in the checkout; `prepare(tailos)` runs `npm ci` first only when that
 check did not already run it for the commit. The deploy and the recorded
 rollback run that pinned `node_modules/.bin/wrangler`, never npx
 (docs/host-requirements.md).
+
+**The Cloudflare sign-in check (wi_0b52999b25bb119d).** On 2026-12-22 a
+release passed its matrix and went live on the hub, bridge and Mini. It then
+failed on TailOS because Cloudflare refused to renew the deployer's saved
+sign-in, so the three healthy targets were rolled back. A job or batch whose
+selection includes TailOS now proves the sign-in works before anything is
+published, and checks it twice:
+
+1. After target selection and before the integrated matrix run starts: for
+   one job right after its selection, and for a batch after its batch-open and
+   batch-adds and selection, before its single matrix run. A pass is saved in
+   the journal (`signInChecked`, the integrated commit), so a resumed wait
+   (`waiting_matrix`, `waiting_inputs`, `waiting_window`) and the lead's own
+   selection after its batch passed do not run it again.
+2. Directly before publication, after the release tools (`prepare` tailos) and
+   before the fence check and the `tasks-hub` update. This one is never
+   skipped: every run that reaches publication repeats it, resumed or not.
+
+A job without TailOS makes no such check. The check runs the pinned
+`<checkout>/node_modules/.bin/wrangler pages deployment list --project-name tailos --json`
+in the deployer checkout (`config.cwd`), after the same install step as the
+release tools (`npm ci` once per commit when `package-lock.json` changed, then
+the exact pin; a missing pin refuses with `Pinned wrangler not installed; run
+npm ci` and runs nothing). The listing needs the same sign-in as a deploy and
+renews an expired one the same way (which rewrites the login file, so it never
+runs beside a deploy). It reads the tailos project's deployments and writes
+nothing on Cloudflare, so it proves access to the project, not only that a
+login file exists. Plain `wrangler whoami` is not used: in 4.145.0 it exits 0
+when signed out. stdin is not a terminal, so no browser login can start. The
+child runs in its own process group with a 60 s limit
+(`CLOUDFLARE_SIGNIN_TIMEOUT_MS`), killed whole when the limit passes. Its
+output can name the account's email and accounts, so it is classified in memory
+and dropped: it reaches no notice, receipt, journal or failure detail.
+
+A failed check refuses the job unpublished at step `sign-in`, target `tailos`.
+`tasks-hub`, every target and the hub's merged state are unchanged, and when
+the first check fails no matrix starts. In a batch only a job whose own release
+selects TailOS is refused, and only once. When either check fails for a batch,
+the batch is dropped through the existing fallback before anything is
+published (`batchFallback` reason `batch-sign-in-failed`, detail the check's
+reason). The lead goes on alone in the same claim. Its own selection is
+checked again only if it includes TailOS; otherwise the lead runs its own
+matrix and releases normally. The members return to the queue marked to
+release alone. If the hub refuses the drop, the lead is refused with the
+check's reason, as for any refused drop. The reason is one of:
+
+- R1 `Cloudflare sign-in on this host has expired or was refused`: wrangler's
+  non-interactive answer to an expired or missing sign-in, a rejected refresh,
+  or the API's authentication error. The refusal notice adds, in plain words,
+  that the Cloudflare sign-in on this host has expired, that nothing was
+  published, and the command to sign in again:
+  `cd <deployer checkout> && node_modules/.bin/wrangler login` (with the
+  configured `cwd` when it is an absolute path of plain characters), then ask
+  the handler to requeue the job. The sign-in itself is the owner's, in an
+  interactive terminal on the deployer host.
+- R2 `Cloudflare sign-in check could not reach Cloudflare`: a network failure,
+  including wrangler's "auth server could not be reached" refresh failure (its
+  text also says "expired", so it is matched first).
+- R3 `Cloudflare sign-in check timed out`: the 60 s limit passed.
+- R4 `Cloudflare sign-in check failed (exit N)` (or `(signal NAME)`, `(not
+  started)`): any other failure.
+
+R2-R4 keep the generic refusal text. None of the reasons names a credential
+word, so the receipt keeps them as they are instead of `unclassified`.
+`tt doctor --role release` reports an expired sign-in with a refresh credential
+as `present (refreshable), not verified online`; that does not prove the
+sign-in works, and only this online check does (docs/host-requirements.md).
 
 **Failure diagnostics in the receipt** (wi_d4e96831ab3a0038). A rolled_back or
 blocked receipt that `tt deployment finish` saves carries, beside its outcomes:

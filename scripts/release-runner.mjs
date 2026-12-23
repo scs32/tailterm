@@ -8,7 +8,7 @@ import { join, resolve, dirname, basename, isAbsolute } from "node:path";
 import { digest, canonical, diffPaths, receiptEligible, MAX_CHECK_TIMEOUT_MS, MATRIX_PREREQUISITES, missingPrerequisites, provisionPrerequisites } from "./verify-matrix.mjs";
 import { PRIORITIES, RUN_TIMEOUT_GRACE_MS, holderCapMs, lockPath, readHostState, holdersOf, canonicalResource, pidGone, groupGone } from "./verify-matrix-host-lock.mjs";
 import { selectReleaseTargets, releaseBaselines, schemaChanged, configuredBaselineTimes } from "./release-targets.mjs";
-import { buildInfo, waitForTailOSCommit, tailosWindow, tailosURL, hostDeps, readyWindow, sanitizeCapture, TAILOS_SWITCH_WINDOW_MS, TRUENAS_READY_WINDOW_MS } from "./release-probe.mjs";
+import { buildInfo, waitForTailOSCommit, tailosWindow, tailosURL, hostDeps, readyWindow, sanitizeCapture, TAILOS_SWITCH_WINDOW_MS, TAILOS_POLL_INTERVAL_MS, TAILOS_FETCH_TIMEOUT_MS, TRUENAS_READY_WINDOW_MS } from "./release-probe.mjs";
 
 const fileDigest = fileSHA256;
 const TRUENAS_BASE = "/mnt/deepfreeze/tailterm-hub", PAIR = ["hub", "bridge"];
@@ -1361,6 +1361,21 @@ async function releaseTurn(config, adapter, turn) {
       }
       state.batchSelected=state.integrated;checkpoint();
     }
+    // The first Cloudflare sign-in check, before the batch's matrix run. A
+    // failed check drops the batch through the fallback before anything is
+    // published: the lead goes on alone in the same claim (checked again only
+    // if its own selection has TailOS) and the members return marked solo, so
+    // only a job whose own release selects TailOS is ever refused for it.
+    // When the hub refuses the drop, the lead is refused with the check's
+    // reason.
+    let signInRefusal;
+    try{await signInFirst(state.integrated,()=>selectReleaseTargets(cwd,baselines,state.integrated));}catch(error){signInRefusal=error;}
+    if(signInRefusal){
+      step=null;
+      const fell=await fallback("batch-sign-in-failed",failureReason(signInRefusal),signInRefusal);
+      if(fell)return fell===true?null:waiting;
+      begin({step:"sign-in",target:"tailos"});throw signInRefusal;
+    }
     const clock=config.now||(()=>Date.now()),wait=config.batch?.importWaitMs??BATCH_IMPORT_WAIT_MS;
     // The matrix step stays set for a failure that does not fall back.
     const fellBack=fell=>{if(fell===true)staged=null;return fell===true?null:waiting;};
@@ -1384,6 +1399,17 @@ async function releaseTurn(config, adapter, turn) {
       // The drop was refused: the import may just have been saved, so the
       // batch stands and is read once more.
     }
+  };
+  // The first Cloudflare sign-in check (wi_0b52999b25bb119d s1): once the
+  // targets are selected and before the integrated matrix starts, only when
+  // TailOS is selected. A pass is saved with the commit it checked, so a
+  // resumed wait (or the lead's own selection after its batch passed) does
+  // not spawn wrangler again at every poll; the second check is never
+  // skipped. A failure throws into the unpublished refusal with step sign-in.
+  const signInFirst=async(integrated,targets)=>{
+    if(typeof adapter.cloudflareSignIn!=="function" || state.signInChecked===integrated || !targets().includes("tailos"))return;
+    begin({step:"sign-in",target:"tailos"});await adapter.cloudflareSignIn(integrated);step=null;
+    state.signInChecked=integrated;checkpoint();
   };
   // The runner check of the release quiet window (wi_3427bf81094d2225): on
   // every pass, after the targets are selected and the integrated matrix is
@@ -1502,22 +1528,47 @@ async function releaseTurn(config, adapter, turn) {
     // (verifyBatch) and is selected here again for its targets; a batch that
     // fell back there is selected here as the lead alone. A resumed wait
     // selects again; the answer depends only on the commits.
-    begin({step:"select"});const selected=selectReleaseTargets(cwd,baselines,integration.integrated);step=null;
-    if(!state.batch && integration.integrated!==job.commit){
-      // Saved before the matrix run is started, so a runner stopped while
-      // the run waits or runs resumes this job from its attempt record.
-      state.phase="waiting_matrix";checkpoint();
-      stage({step:"matrix"});
-      await fence();if(await adapter.verifyIntegrated({...job,integratedCommit:integration.integrated,...selection([job.plan])})!==true)return {jobId:job.id,outcome:"waiting_matrix"};
-      staged=null;state.phase="integrated";checkpoint();
+    // A batch dropped at the second sign-in check comes back here once, as
+    // the lead alone.
+    let selected;
+    for(;;){
+      begin({step:"select"});selected=selectReleaseTargets(cwd,baselines,integration.integrated);step=null;
+      await signInFirst(integration.integrated,()=>selected);
+      if(!state.batch && integration.integrated!==job.commit){
+        // Saved before the matrix run is started, so a runner stopped while
+        // the run waits or runs resumes this job from its attempt record.
+        state.phase="waiting_matrix";checkpoint();
+        stage({step:"matrix"});
+        await fence();if(await adapter.verifyIntegrated({...job,integratedCommit:integration.integrated,...selection([job.plan])})!==true)return {jobId:job.id,outcome:"waiting_matrix"};
+        staged=null;state.phase="integrated";checkpoint();
+      }
+      const windowWait=await quietWindow(selected);if(windowWait)return windowWait;
+      if(adapter.verifyInputs){stage({step:"inputs"});if(!await adapter.verifyInputs(integration.integrated)){state.phase="waiting_inputs";checkpoint();return {jobId:job.id,outcome:"waiting_inputs"};}staged=null;}
+      // w2: the pinned wrangler is installed (npm ci when the lockfile changed)
+      // and checked before publication, so a missing one refuses the job
+      // unpublished with no target deployed. It runs before the fence check, so
+      // a claim lost during npm ci is still found unpublished.
+      if(selected.includes("tailos") && adapter.releaseTools){begin({step:"prepare",target:"tailos"});await adapter.releaseTools(integration.integrated);step=null;}
+      // The second Cloudflare sign-in check, directly before publication and
+      // after the install, on every run that gets here (a resumed one too). It
+      // stays before the fence check, so a claim lost meanwhile is still found
+      // unpublished. A batch that fails it is dropped through the fallback, as
+      // at the first check, and the lead goes on alone from its selection;
+      // when the hub refuses the drop, the lead is refused.
+      if(selected.includes("tailos") && typeof adapter.cloudflareSignIn==="function"){
+        begin({step:"sign-in",target:"tailos"});
+        let refusal;try{await adapter.cloudflareSignIn(integration.integrated);}catch(error){refusal=error;}
+        if(refusal){
+          if(!state.batch)throw refusal;
+          step=null;const fell=await fallback("batch-sign-in-failed",failureReason(refusal),refusal);
+          if(fell===true){integration={expected:state.expected,integrated:state.integrated};continue;}
+          if(fell){state.phase="waiting_matrix";checkpoint();return {jobId:job.id,outcome:"waiting_matrix"};}
+          begin({step:"sign-in",target:"tailos"});throw refusal;
+        }
+        step=null;
+      }
+      break;
     }
-    const windowWait=await quietWindow(selected);if(windowWait)return windowWait;
-    if(adapter.verifyInputs){stage({step:"inputs"});if(!await adapter.verifyInputs(integration.integrated)){state.phase="waiting_inputs";checkpoint();return {jobId:job.id,outcome:"waiting_inputs"};}staged=null;}
-    // w2: the pinned wrangler is installed (npm ci when the lockfile changed)
-    // and checked before publication, so a missing one refuses the job
-    // unpublished with no target deployed. It runs before the fence check, so
-    // a claim lost during npm ci is still found unpublished.
-    if(selected.includes("tailos") && adapter.releaseTools){begin({step:"prepare",target:"tailos"});await adapter.releaseTools(integration.integrated);step=null;}
     stage({step:"publish"});await fence();publishIntegration(cwd,integration.integrated,integration.expected);state.published=true;staged=null;checkpoint();
     await adapter.merged(integration.integrated);state.phase="merged";checkpoint();
     const receipt={version:1,jobId:job.id,commit:integration.integrated,verificationDigest:job.verificationDigest,targets:[],outcome:"released"};
@@ -1799,6 +1850,75 @@ export function pushCauseText(cause){
   const stderr=typeof cause.stderrSHA256==="string"&&/^[a-f0-9]{64}$/.test(cause.stderrSHA256)?` The sanitized stderr is in the private journal (sha256 ${cause.stderrSHA256.slice(0,12)}).`:"";
   return said+check+stderr;
 }
+
+// The Cloudflare sign-in check (wi_0b52999b25bb119d). Before a release that
+// selects TailOS starts its integrated matrix, and again directly before
+// publication, the runner proves this host can still reach the tailos Pages
+// project, so an expired sign-in refuses the job unpublished instead of
+// failing the last target after the others are live. The probe is the pinned
+// wrangler's read-only "pages deployment list --project-name tailos --json":
+// it needs the same sign-in as a deploy (and renews it the same way), makes
+// one GET of the project's deployments and writes nothing on Cloudflare.
+// Plain whoami is not used: in 4.145.0 it exits 0 when signed out. stdin is
+// not a TTY, so wrangler never starts a browser login. The child runs in its
+// own process group (wrangler's bin starts a second node process), killed
+// whole at the time limit. Its output can name the account's email and
+// accounts, so it is only classified in memory and then dropped: it reaches
+// no error, journal, receipt or notice. The messages below are those of
+// wrangler 4.145.0; an unknown failure still refuses, with the exit status.
+export const CLOUDFLARE_SIGNIN_TIMEOUT_MS = 60000;
+export const SIGN_IN_ARGS = ["pages", "deployment", "list", "--project-name", "tailos", "--json"];
+export const SIGN_IN_REASONS = { refused: "Cloudflare sign-in on this host has expired or was refused", unreachable: "Cloudflare sign-in check could not reach Cloudflare", timeout: "Cloudflare sign-in check timed out" };
+// Checked first: the token-refresh-unreachable body also says "expired".
+const SIGN_IN_UNREACHABLE = /could not be reached|fetch failed|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|getaddrinfo/;
+// requireAuth's non-interactive answer to an expired or missing sign-in, the
+// other not-logged-in bodies, and the API's authentication refusals.
+const SIGN_IN_REFUSED = /necessary to set a CLOUDFLARE_API_TOKEN|has expired and could not be refreshed|no credentials were found|Did not login|Authentication error|\[code: 10000\]|\[code: 9106\]|not logged in/i;
+const SIGN_IN_OUTPUT_MAX = 65536, SIGN_IN_CLOSE_GRACE_MS = 2000;
+export function signInTimeout(config) {
+  const t = config?.signIn?.timeoutMs;
+  return Number.isSafeInteger(t) && t > 0 && t <= 600000 ? t : CLOUDFLARE_SIGNIN_TIMEOUT_MS;
+}
+// Runs one probe and resolves {status, signal, timedOut, started, output};
+// never rejects. output is the tail of stdout and stderr together, for the
+// classification only.
+export function runSignInProbe(bin, args, { cwd, timeoutMs }) {
+  return new Promise(resolveRun => {
+    let child, output = "", status = null, signal = null, timedOut = false, done = false, grace = null, timer = null;
+    const finish = started => {
+      if (done) return; done = true; clearTimeout(timer); clearTimeout(grace);
+      try { child?.stdout?.destroy(); child?.stderr?.destroy(); } catch {}
+      resolveRun({ status, signal, timedOut, started, output });
+    };
+    try { child = spawn(bin, args, { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] }); } catch { finish(false); return; }
+    const keep = chunk => { output = (output + chunk).slice(-SIGN_IN_OUTPUT_MAX); };
+    child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8"); child.stdout.on("data", keep); child.stderr.on("data", keep);
+    timer = setTimeout(() => { timedOut = true; try { process.kill(-child.pid, "SIGKILL"); } catch {} finish(true); }, timeoutMs);
+    child.on("error", () => finish(false));
+    // Output may still be draining at exit; a descendant that keeps the pipes
+    // open past a short grace does not hold the check.
+    child.on("exit", (code, sig) => { if (done) return; status = code; signal = sig; grace = setTimeout(() => finish(true), SIGN_IN_CLOSE_GRACE_MS); });
+    child.on("close", () => { if (status !== null || signal !== null) finish(true); });
+  });
+}
+// The fixed reason for a probe result, or null when it passed. Nothing of the
+// output is returned.
+export function signInVerdict(r) {
+  if (r?.timedOut === true) return SIGN_IN_REASONS.timeout;
+  if (r?.started === true && r.status === 0) return null;
+  const text = typeof r?.output === "string" ? r.output : "";
+  if (SIGN_IN_UNREACHABLE.test(text)) return SIGN_IN_REASONS.unreachable;
+  if (SIGN_IN_REFUSED.test(text)) return SIGN_IN_REASONS.refused;
+  if (r?.started !== true) return "Cloudflare sign-in check failed (not started)";
+  return Number.isSafeInteger(r.status) ? `Cloudflare sign-in check failed (exit ${r.status})` : `Cloudflare sign-in check failed (signal ${/^SIG[A-Z0-9]{1,12}$/.test(r.signal || "") ? r.signal : "unknown"})`;
+}
+// The sign-in command a refused-sign-in notice names: the deployer checkout
+// only when it is an absolute path of plain characters.
+export function signInCommand(cwd) {
+  return typeof cwd === "string" && isAbsolute(cwd) && /^[A-Za-z0-9_.\/-]{1,200}$/.test(cwd) ? `cd ${cwd} && node_modules/.bin/wrangler login` : "node_modules/.bin/wrangler login, run in the deployer checkout named by the deploy config's cwd";
+}
+// The previous commit a TailOS rollback probe expects (its --expect-commit).
+const expectedCommit = argv => { const i = Array.isArray(argv) ? argv.indexOf("--expect-commit") : -1; return i < 0 ? undefined : argv[i + 1]; };
 
 export class HostAdapter {
   constructor(config,job){this.config=config;this.job=job;this.artifacts=new Map();this.serial=0;this.now=()=>Date.now();
@@ -2218,10 +2338,28 @@ export class HostAdapter {
   // when the exact pinned version is not installed.
   async releaseTools(commit){
     if(git(this.config.cwd,"rev-parse","HEAD")!==commit)throw releaseError("Candidate build checkout mismatch");
+    return this.installWrangler(commit);
+  }
+  // The install both checks before publication share: npm ci once per
+  // commit when the lockfile changed, then the exact pinned version, so a job
+  // that moves the pin passes the first sign-in check with its own wrangler.
+  installWrangler(commit){
     const baselines=this.baselines||this.config.baselines;
     if(this.installedFor!==commit && changedPaths(this.config.cwd,baselines.tailos,commit).includes("package-lock.json"))this.command(["npm","ci"]);
     this.installedFor=commit;
-    if(!pinnedWrangler(this.config.cwd))throw releaseError("Pinned wrangler not installed; run npm ci");
+    const bin=pinnedWrangler(this.config.cwd);if(!bin)throw releaseError("Pinned wrangler not installed; run npm ci");
+    return bin;
+  }
+  // The Cloudflare sign-in check (SIGN_IN_ARGS above): the pinned wrangler of
+  // the deployer checkout, run directly and never through command(), whose
+  // reasons and kept host output come from the child. A failure throws one
+  // fixed reason (SIGN_IN_REASONS, or the exit status); the output is dropped
+  // here. Never run beside a deploy: a renewal rewrites the login file.
+  async cloudflareSignIn(commit){
+    if(git(this.config.cwd,"rev-parse","HEAD")!==commit)throw releaseError("Candidate build checkout mismatch");
+    const bin=this.installWrangler(commit);
+    const verdict=signInVerdict(await runSignInProbe(bin,SIGN_IN_ARGS,{cwd:this.config.cwd,timeoutMs:signInTimeout(this.config)}));
+    if(verdict!==null)throw releaseError(verdict);
   }
   async prepare(target,commit){
     if(git(this.config.cwd,"rev-parse","HEAD")!==commit)throw releaseError("Candidate build checkout mismatch");
@@ -2436,12 +2574,37 @@ export class HostAdapter {
       // A program recorded with the pinned binary needs it installed; one an
       // older inputs script recorded (npx wrangler) runs as recorded.
       if(a.rollbackProgram?.[0]===wranglerBin(this.config.cwd) && !pinnedWrangler(this.config.cwd))throw releaseError("Pinned wrangler not installed; run npm ci");
-      this.command(a.rollbackProgram);
+      // A failed program (the 2026-12-22 expired sign-in) may have changed
+      // nothing: TailOS counts as restored only when it is seen serving the
+      // previous commit through the whole switch window.
+      try{this.command(a.rollbackProgram);}catch{return this.heldTailOSRead(expectedCommit(a.rollbackProbe));}
     }
     const r=JSON.parse(this.command(a.rollbackProbe));
     if(PAIR.includes(target))this.readyWait(target,"rollback",r);
     if(target==="tailos")this.probeWaits.set("tailos:rollback",{lastCommit:sha(r.lastCommit)?r.lastCommit:null,waitedMs:Number.isSafeInteger(r.waitedMs)&&r.waitedMs>=0?r.waitedMs:null});
     return r.restored===true && r.databaseWritesPreserved===true;
+  }
+  // After a failed TailOS rollback program: reads release.json at each poll
+  // interval from the first read to the end of the switch window (a window of
+  // 0 is one read). true only when every read is exactly the previous commit;
+  // a read of any other commit, or one that fails or holds no 40-hex commit,
+  // ends it false at once. Unlike the rollback probe, which stops at its first
+  // match, a late switch to the new build is caught. The wait is recorded for
+  // the journal and the notice either way; with no valid previous commit
+  // nothing is read.
+  async heldTailOSRead(previous){
+    if(!sha(previous))return false;
+    let windowMs;try{windowMs=tailosWindow(this.config);}catch{return false;}
+    const deps=this.probeDeps,url=tailosURL(this.config),start=deps.now();
+    let lastCommit=null;
+    for(;;){
+      let commit=null;
+      try{const r=await deps.fetchJSON(url,TAILOS_FETCH_TIMEOUT_MS);if(sha(r?.commit))commit=r.commit;}catch{}
+      if(commit)lastCommit=commit;
+      const waitedMs=deps.now()-start,held=commit===previous;
+      if(!held || waitedMs>=windowMs){this.probeWaits.set("tailos:rollback",{lastCommit,waitedMs});return held;}
+      await deps.sleep(Math.min(TAILOS_POLL_INTERVAL_MS,windowMs-waitedMs));
+    }
   }
   probeWait(target,kind){return this.probeWaits.get(target+":"+kind);}
   hostRollbackOutput(target){return this.hostRollbackOutputs.get(target);}
@@ -2507,7 +2670,7 @@ export class HostAdapter {
     const waits=(Array.isArray(details.probeWaits)?details.probeWaits:[]).filter(w=>w?.target==="tailos" && ["live","rollback"].includes(w.probe) && !(w.probe==="live" && w.passed===true)).map(w=>` TailOS ${w.probe==="live"?"live check":"rollback probe"} last saw ${sha(w.lastCommit)?w.lastCommit:"no readable release.json"}${Number.isSafeInteger(w.waitedMs)&&w.waitedMs>=0?` after ${Math.round(w.waitedMs/1000)} s`:""}.`).join("");
     if(details.outcome==="refused"){
       const reason=typeof details.reason==="string"&&REASON.test(details.reason)?details.reason:"unclassified";
-      return this.command([this.config.tt||"tt","send","--kind","notice","--subject","Release refused before publication","--text",`Release ${this.job.id} was refused before publication; nothing was published or deployed. Reason: ${reason}.${reason.startsWith("integration-conflict")?" Next: re-apply the candidate on the current tasks-hub through a follow-through item and re-review the new commit.":""} Handler reconciliation required.`,"--request-id",`${this.job.id}-release-failure`,"--ref",`release-job=${this.job.id}`,...wakeRef(WAKE.attention)]);
+      return this.command([this.config.tt||"tt","send","--kind","notice","--subject","Release refused before publication","--text",`Release ${this.job.id} was refused before publication; nothing was published or deployed. Reason: ${reason}.${reason.startsWith("integration-conflict")?" Next: re-apply the candidate on the current tasks-hub through a follow-through item and re-review the new commit.":""}${reason===SIGN_IN_REASONS.refused?` The Cloudflare sign-in on this host has expired. Sign in again on this host with: ${signInCommand(this.config.cwd)}, then ask the handler to requeue the job.`:""} Handler reconciliation required.`,"--request-id",`${this.job.id}-release-failure`,"--ref",`release-job=${this.job.id}`,...wakeRef(WAKE.attention)]);
     }
     if(details.push==="failed")return this.command([this.config.tt||"tt","send","--kind","notice","--subject","Release is live but the tasks-hub push failed","--text",`Release ${this.job.id} is live and verified, but the fast-forward push of tasks-hub to origin failed.${pushCauseText(details.pushCause)} Live targets were not rolled back; inspect the remote and push tasks-hub by hand.`,"--request-id",`${this.job.id}-push-failure`,"--ref",`release-job=${this.job.id}`,...wakeRef(WAKE.attention)]);
     return this.command([this.config.tt||"tt","send","--kind","notice","--subject","Release failed and requires recovery","--text",`Release failed for ${this.job.id}; inspect the private host journal. Automatic rollback attempted once; handler reconciliation required.${details.revert==="failed"?" The tasks-hub revert failed, so the rolled-back change is still on tasks-hub.":""}${details.rollbackBlocked===true&&details.revert==="committed"?" tasks-hub was reverted, but at least one target could not be rolled back and still runs the released code; roll it back by hand before the next release.":""}${waits}`,"--request-id",`${this.job.id}-release-failure`,"--ref",`release-job=${this.job.id}`,...wakeRef(WAKE.attention)]);

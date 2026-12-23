@@ -668,7 +668,7 @@ end(undefined);
 `);chmodSync(tt,0o755);
  const adapter=()=>{
   const host=new HostAdapter({cwd,journalDirectory:home,tt},j),stub=fake();host.calls=stub.calls;
-  for(const key of ["releaseTools","prepare","deploy","check","rollback","escalate","requestBug","block","refuse"])host[key]=stub[key];
+  for(const key of ["releaseTools","cloudflareSignIn","prepare","deploy","check","rollback","escalate","requestBug","block","refuse"])host[key]=stub[key];
   host.verifyIntegrated=async()=>true;host.verifyInputs=async()=>true;host.settleMatrixRuns=async()=>true;host.retain=async()=>{};
   return host;
  };

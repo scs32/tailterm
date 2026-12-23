@@ -503,10 +503,10 @@ export const HELD_SUBJECT="Deployer is restarting itself onto the published scri
 export function batchJobs(files,{moved="client/hub.js"}={}){
  const f=fixture();
  const jobs=files.map(([file,text],i)=>{
-  git(f.cwd,"checkout","--quiet","--detach",f.base);const commit=change(f,file,text);
+  git(f.cwd,"checkout","--quiet","--detach",f.base);mkdirSync(dirname(join(f.cwd,file)),{recursive:true});const commit=change(f,file,text);
   return {id:`rel_b${i+1}`,taskId:"tsk_fixture",entryId:`tqe_b${i+1}`,itemId:`wi_b${i+1}`,itemRevision:1,scopeRevision:1,orderMessageSeq:7,repository:"fixture",baseCommit:f.base,commit,verificationDigest:String(i+1).repeat(64),state:i?"verified":"claimed",generation:i?1:2,pauseGeneration:1,plan:{commit},...(i?{}:{agentId:"agt_fixture",runId:"run_fixture"})};
  });
- git(f.cwd,"checkout","--quiet","tasks-hub");if(moved)change(f,moved,"release");git(f.cwd,"checkout","--quiet","--detach","tasks-hub");
+ git(f.cwd,"checkout","--quiet","tasks-hub");if(moved){mkdirSync(dirname(join(f.cwd,moved)),{recursive:true});change(f,moved,"release");}git(f.cwd,"checkout","--quiet","--detach","tasks-hub");
  return {f,lead:jobs[0],members:jobs.slice(1),tip:git(f.cwd,"rev-parse","refs/heads/tasks-hub")};
 }
 // A fake adapter that also takes the batch calls, as the hub would: each
@@ -590,7 +590,7 @@ end(undefined);
  // A host adapter whose batch calls, fence and detail go through that tt.
  const adapter=()=>{
   const host=new HostAdapter({cwd:b.f.cwd,journalDirectory:home,tt},read().job),stub=fake();host.calls=stub.calls;
-  for(const key of ["merged","releaseTools","prepare","deploy","check","rollback","finish","escalate","requestBug","block","refuse"])host[key]=stub[key];
+  for(const key of ["merged","releaseTools","cloudflareSignIn","prepare","deploy","check","rollback","finish","escalate","requestBug","block","refuse"])host[key]=stub[key];
   host.verifyIntegrated=async()=>{stub.calls.push("verify");return true;};host.verifyInputs=async()=>true;host.settleMatrixRuns=async()=>true;host.retain=async()=>{};
   return host;
  };
@@ -632,7 +632,7 @@ end(undefined);
  const seen=[];
  const release=(c,adapter)=>{
   seen.push(c);const stub=fake();
-  for(const key of ["releaseTools","prepare","deploy","check","rollback","escalate","requestBug"])adapter[key]=stub[key];
+  for(const key of ["releaseTools","cloudflareSignIn","prepare","deploy","check","rollback","escalate","requestBug"])adapter[key]=stub[key];
   adapter.verifyIntegrated=async()=>true;adapter.verifyInputs=async()=>true;adapter.settleMatrixRuns=async()=>true;adapter.retain=async()=>{};
   return runRelease({...c,testPolicy:config.testPolicy},adapter);
  };
@@ -727,3 +727,48 @@ export function untaggedNoticeSends(source){
  const sends=source.split("\n").map((text,i)=>({line:i+1,text})).filter(l=>/"--kind",\s*"notice"/.test(l.text));
  return {count:sends.length,untagged:sends.filter(l=>!/\.\.\.(?:wakeRef\((?:notice\.wake|WAKE\.(?:routine|attention))\)|\(to\?\[\]:wakeRef\(notice\.wake\)\))\]\)/.test(l.text)).map(l=>l.line)};
 }
+
+// Cloudflare sign-in check (wi_0b52999b25bb119d). A fake pinned wrangler: an
+// executable node script at <cwd>/node_modules/.bin/wrangler beside an exact
+// pinned install, never the real wrangler and never npx. Its behaviour comes
+// from a JSON file outside the checkout: exit, stdout, stderr, sleepMs and
+// grandchild (a descendant that keeps the pipes open, for the group kill).
+// Each call records its argv, cwd, whether stdin is a TTY, HOME and the
+// grandchild's pid. Nothing here reads a login file or reaches the network.
+export const SIGN_IN_EMAIL="owner@example.test",SIGN_IN_ACCOUNT="Fixture Owner Account";
+// Bodies as wrangler 4.145.0 prints them (wrangler-dist/cli.js).
+export const SIGN_IN_BODIES={
+ expired:`✘ [ERROR] In a non-interactive environment, it's necessary to set a CLOUDFLARE_API_TOKEN environment variable for wrangler to work. Please go to https://developers.cloudflare.com/fundamentals/api/get-started/create-token/ for instructions on how to create an api token, and assign its value to CLOUDFLARE_API_TOKEN.\n`,
+ refreshRejected:"✘ [ERROR] Your auth token has expired and could not be refreshed, and the environment is non-interactive. Run `wrangler login` in an interactive terminal or set a CLOUDFLARE_API_TOKEN.\n",
+ apiAuth:"✘ [ERROR] A request to the Cloudflare API (/accounts/0123/pages/projects/tailos/deployments) failed.\n\n  Authentication error [code: 10000]\n",
+ unreachable:"✘ [ERROR] Your auth token has expired and could not be refreshed because the Cloudflare auth server could not be reached. This is usually a network problem (connectivity, proxy, or IPv6), not an invalid login: your stored credentials were left unchanged. Check your connection and try again.\n",
+ fetchFailed:"✘ [ERROR] fetch failed\n  getaddrinfo ENOTFOUND api.cloudflare.com\n",
+ other:"✘ [ERROR] Project not found. The specified project name does not match any of your existing projects. [code: 8000007]\n",
+};
+export const SIGN_IN_LISTING=JSON.stringify([{Id:"0123abcd",Environment:"Production",Branch:"main",Source:"c".repeat(7),Deployment:"https://0123abcd.tailos.pages.dev",Status:"1 day ago",Build:"https://dash.cloudflare.com/0123/pages/view/tailos/0123abcd",Account:SIGN_IN_ACCOUNT,Email:SIGN_IN_EMAIL}])+"\n";
+export function signInWrangler(cwd=mkdtempSync(join(tmpdir(),"release-signin-cwd-")),behaviour={},{pin="4.145.0",installed=pin}={}){
+ const dir=mkdtempSync(join(tmpdir(),"release-signin-")),record=join(dir,"calls.jsonl"),file=join(dir,"behaviour.json");
+ writeFileSync(join(cwd,"package.json"),JSON.stringify({devDependencies:{wrangler:pin}}));
+ if(installed){mkdirSync(join(cwd,"node_modules/wrangler"),{recursive:true});writeFileSync(join(cwd,"node_modules/wrangler/package.json"),JSON.stringify({version:installed}));}
+ mkdirSync(join(cwd,"node_modules/.bin"),{recursive:true});
+ const bin=join(cwd,"node_modules/.bin/wrangler");
+ writeFileSync(bin,"#!"+process.execPath+`
+const fs=require('fs'),cp=require('child_process');const b=JSON.parse(fs.readFileSync(${JSON.stringify(file)},'utf8'));
+let grandchild=null;if(b.grandchild){const c=cp.spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:['ignore','inherit','inherit']});grandchild=c.pid;}
+fs.appendFileSync(${JSON.stringify(record)},JSON.stringify({script:process.argv[1],argv:process.argv.slice(2),cwd:process.cwd(),tty:process.stdin.isTTY===true,home:process.env.HOME,grandchild})+'\\n');
+if(b.stdout)process.stdout.write(b.stdout);if(b.stderr)process.stderr.write(b.stderr);
+if(b.sleepMs)setTimeout(()=>process.exit(b.exit||0),b.sleepMs);else process.exitCode=b.exit||0;
+`);chmodSync(bin,0o755);
+ const set=next=>writeFileSync(file,JSON.stringify(next));set(behaviour);
+ const calls=()=>existsSync(record)?readFileSync(record,"utf8").split("\n").filter(Boolean).map(l=>JSON.parse(l)):[];
+ return {cwd,bin,dir,set,calls};
+}
+// A git fixture whose checkout ignores the fake install, so the runner's
+// clean-checkout checks still hold with it in place.
+export function signInFixture(behaviour){
+ const f=fixture();writeFileSync(join(f.cwd,".git/info/exclude"),"node_modules/\npackage.json\n");
+ return {f,w:signInWrangler(f.cwd,behaviour)};
+}
+// HOME for the duration of one test: a temporary directory, so nothing the
+// child might look for in the real home exists.
+export function tempHome(t){const home=mkdtempSync(join(tmpdir(),"release-signin-home-")),prior=process.env.HOME;process.env.HOME=home;t.after(()=>{process.env.HOME=prior;});return home;}
