@@ -34,7 +34,7 @@ async function main() {
     await prepareWorkItemContext(client, {
       itemTaskId: input.task, itemId: input.item, itemRevision: input.revision,
       workOrderMessage: { taskId: input.task, seq: input.order },
-    }, { bounded: true });
+    });
   const plan = teamLaunchPlan({ team: exampleTeam(input.template),
     servers: [{ id: "local", name: input.host }], mainServerId: "local",
     projectFolders: { local: input.cwd }, itemRouting,
