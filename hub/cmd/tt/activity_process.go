@@ -619,3 +619,205 @@ func nativeRuntimeDiscovery(ctx context.Context, b runtimeBinding, a api.Agent) 
 	p := found[0]
 	return runtimeProcessReceipt{Hub: b.Hub, Task: b.Task, Agent: b.Agent, Run: b.Run, Session: b.Session, Socket: socket, SessionID: s.ID, SessionCreated: s.Created, PID: p.pid, Started: p.started, PanePID: anchor, PaneStarted: root.started}, nil
 }
+
+// hostExitCheck confirms on this host that a run whose wrapper never reported
+// its exit is dead and its pane idle (wi_b69128b39a67cf54). It reads only the
+// run's receipt, the process table and, for a receipt without pane fields,
+// one tmux list of the receipt's session. It never signals a process and
+// never types into, resizes or closes a pane. table reads the host's process
+// table; tmux runs one read-only tmux command on the named -L socket ("" is
+// the default server).
+type hostExitCheck struct {
+	table func(ctx context.Context) (map[int]discoveredProcess, error)
+	tmux  func(ctx context.Context, socket string, args ...string) ([]byte, error)
+}
+
+// deploymentExitCheck is the check tt deployment setup runs; tests replace it.
+var deploymentExitCheck = hostExitCheck{table: processTable, tmux: socketTmux}
+
+// socketTmux runs tmux on the receipt's own socket, not this process's
+// TT_TMUX_SOCKET.
+func socketTmux(ctx context.Context, socket string, args ...string) ([]byte, error) {
+	if socket != "" {
+		args = append([]string{"-L", socket}, args...)
+	}
+	return exec.CommandContext(ctx, "tmux", args...).Output()
+}
+
+// hostExitRefusal is a named check that failed or could not be read.
+type hostExitRefusal struct{ check string }
+
+func (r *hostExitRefusal) Error() string { return r.check }
+
+func refuseExit(format string, args ...any) error {
+	return &hostExitRefusal{check: fmt.Sprintf(format, args...)}
+}
+
+// Pane states confirm returns for the exit report's text.
+const (
+	hostExitPaneIdle = "the pane holds only the wrapper and an idle login shell"
+	hostExitPaneGone = "its tmux session is gone"
+)
+
+// confirm runs the checks in order: the receipt (x1 a), its report fields
+// (x1 d), the runtime process (x1 b) and the pane (x1 c). It returns the
+// receipt and the pane state, or a *hostExitRefusal naming the first check
+// that failed or could not be read. It makes no hub call and writes nothing.
+func (h hostExitCheck) confirm(ctx context.Context, hub, task, agent, run string) (runtimeProcessReceipt, string, error) {
+	var receipt runtimeProcessReceipt
+	data, err := os.ReadFile(runtimeProcessPath(hub, agent, run))
+	if err != nil || json.Unmarshal(data, &receipt) != nil {
+		return receipt, "", refuseExit("no readable process receipt for %s on this host", run)
+	}
+	for _, f := range [][3]string{{"hub", receipt.Hub, hub}, {"project", receipt.Task, task}, {"agent", receipt.Agent, agent}, {"run", receipt.Run, run}} {
+		if f[1] != f[2] {
+			return receipt, "", refuseExit("receipt names another run: its %s is %q, not %q", f[0], f[1], f[2])
+		}
+	}
+	if receipt.ExitedAt.IsZero() {
+		return receipt, "", refuseExit("receipt records no exit")
+	}
+	if !receipt.ExitReportedAt.IsZero() {
+		return receipt, "", refuseExit("receipt records the exit report accepted at %s", receipt.ExitReportedAt.UTC().Format(time.RFC3339))
+	}
+	if receipt.ExitReportStopped != "" {
+		return receipt, "", refuseExit("the wrapper stopped reporting the exit: %s", receipt.ExitReportStopped)
+	}
+	if h.table == nil {
+		return receipt, "", refuseExit("process table unreadable")
+	}
+	processes, err := h.table(ctx)
+	if err != nil || processes == nil {
+		return receipt, "", refuseExit("process table unreadable")
+	}
+	if receipt.PID < 1 || receipt.Started == "" {
+		return receipt, "", refuseExit("runtime process identity unrecorded")
+	}
+	if p, ok := processes[receipt.PID]; ok && p.started == receipt.Started {
+		return receipt, "", refuseExit("runtime still running (pid %d)", receipt.PID)
+	}
+	if receipt.PanePID > 0 && receipt.PaneStarted != "" && receipt.Shell != "" {
+		if err := paneIdle(processes, receipt); err != nil {
+			return receipt, "", err
+		}
+		return receipt, hostExitPaneIdle, nil
+	}
+	return h.unrecordedPane(ctx, processes, receipt)
+}
+
+// paneIdle maps idleShellTree, the death probe's rule, to a named refusal.
+func paneIdle(processes map[int]discoveredProcess, receipt runtimeProcessReceipt) error {
+	switch state, detail := idleShellTree(processes, receipt); state {
+	case handlerProbeGone:
+		return nil
+	case handlerProbeAlive:
+		return refuseExit("pane is busy: %s", detail)
+	default:
+		return refuseExit("pane could not be confirmed idle: %s", detail)
+	}
+}
+
+// unrecordedPane checks the pane of a receipt that records none: the
+// receipt's tmux session, read now on its socket, is gone, or it has one pane
+// whose process is a tt wrapper with only an idle login shell under it.
+func (h hostExitCheck) unrecordedPane(ctx context.Context, processes map[int]discoveredProcess, receipt runtimeProcessReceipt) (runtimeProcessReceipt, string, error) {
+	if receipt.Session == "" || h.tmux == nil {
+		return receipt, "", refuseExit("tmux session unreadable: the receipt names no session")
+	}
+	fields := []string{"session_id", "session_created", "session_name", "TAILTERM_HUB", "TAILTERM_TASK", "TAILTERM_AGENT", "TAILTERM_RUN", "pane_pid"}
+	for i, f := range fields {
+		fields[i] = `"#{q/e:` + f + `}"`
+	}
+	format := "[" + strings.Join(fields, ",") + "]"
+	var rows [][]string
+	// tmux stops expanding a format after 100 ms and still exits 0, so a cut
+	// row is read once more, as localSessions does.
+	for read := 0; ; read++ {
+		raw, err := h.tmux(ctx, receipt.Socket, "list-panes", "-s", "-t", "="+receipt.Session, "-F", format)
+		if err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				stderr := string(exit.Stderr)
+				if strings.Contains(stderr, "can't find session") || strings.Contains(stderr, "no server running") || strings.Contains(stderr, "No such file or directory") {
+					return receipt, hostExitPaneGone, nil
+				}
+			}
+			return receipt, "", refuseExit("tmux session unreadable")
+		}
+		rows = rows[:0]
+		cut := false
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			var f []string
+			if json.Unmarshal([]byte(line), &f) != nil || len(f) != len(fields) {
+				cut = true
+				break
+			}
+			rows = append(rows, f)
+		}
+		if !cut {
+			break
+		}
+		if read == 1 {
+			return receipt, "", refuseExit("tmux session unreadable")
+		}
+	}
+	for _, f := range rows {
+		s := ownedSession{ID: f[0], Created: f[1], Name: f[2], Hub: f[3], Task: f[4], Agent: f[5], Run: f[6]}
+		if !s.valid() || s.Name != receipt.Session || s.Hub != receipt.Hub || s.Task != receipt.Task || s.Agent != receipt.Agent || s.Run != receipt.Run ||
+			(receipt.SessionID != "" && s.ID != receipt.SessionID) || (receipt.SessionCreated != "" && s.Created != receipt.SessionCreated) {
+			return receipt, "", refuseExit("tmux session %s is not the run's own", receipt.Session)
+		}
+	}
+	if len(rows) != 1 {
+		return receipt, "", refuseExit("pane is busy: the session has %d panes, not one", len(rows))
+	}
+	pane, err := strconv.Atoi(rows[0][7])
+	if err != nil || pane < 1 {
+		return receipt, "", refuseExit("tmux session unreadable")
+	}
+	wrapper, ok := processes[pane]
+	if !ok || filepath.Base(wrapper.executable) != "tt" {
+		return receipt, "", refuseExit("pane is busy: pane process %d is not the tt wrapper", pane)
+	}
+	probe := receipt
+	probe.PanePID, probe.PaneStarted = pane, wrapper.started
+	if probe.Shell == "" {
+		// Only the wrapper records Shell, and an old wrapper did not: the
+		// single child counts as the shell only when it is a login shell.
+		var children []discoveredProcess
+		for pid, p := range processes {
+			if p.parent == pane && pid != pane {
+				children = append(children, p)
+			}
+		}
+		if len(children) != 1 || !strings.HasPrefix(children[0].executable, "-") {
+			return receipt, "", refuseExit("pane is busy: pane process %d holds no single login shell", pane)
+		}
+		probe.Shell = strings.TrimPrefix(children[0].executable, "-")
+	}
+	if err := paneIdle(processes, probe); err != nil {
+		return receipt, "", err
+	}
+	return receipt, hostExitPaneIdle, nil
+}
+
+// recordHostExitReport records in the run's receipt when the hub accepted the
+// exit setup reported for it. It writes only ExitReportedAt, the field the
+// wrapper itself records, and only while the receipt still names this run,
+// records its exit and records no report outcome.
+func recordHostExitReport(hub, task, agent, run string, accepted time.Time) error {
+	path := runtimeProcessPath(hub, agent, run)
+	var receipt runtimeProcessReceipt
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, &receipt); err != nil {
+		return err
+	}
+	if receipt.Hub != hub || receipt.Task != task || receipt.Agent != agent || receipt.Run != run || receipt.ExitedAt.IsZero() || !receipt.ExitReportedAt.IsZero() || receipt.ExitReportStopped != "" {
+		return nil
+	}
+	receipt.ExitReportedAt = accepted.UTC()
+	return writePrivateJSON(path, receipt)
+}

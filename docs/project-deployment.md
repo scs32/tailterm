@@ -969,6 +969,32 @@ Re-provision means the action every refusal notice but `load-failed` names: run
 provisioning order at the top of this document). No release is active in a refusal that
 followed a restart attempt, because only an idle deployer attempts one.
 
+**A predecessor whose wrapper did not report its exit.** A wrapper older than
+pane receipts records its runtime's exit but cannot report it, so the hub can
+show the predecessor run neither exited nor closed after it died, and spawn
+refuses a run that is not exited. When `tt deployment setup` gets
+`--expected-run-id RUN` and the hub shows that run of the named deployer
+neither exited nor closed, setup first checks on this host, before any hub
+write, provisioning or spawn: the run's process receipt exists, names exactly
+this hub, project, agent and run, and records its exit; its runtime process
+(PID and start time) is gone, or that PID now names another process; the pane
+holds only the `tt wrap` process and an idle login shell started after the
+exit (read from the receipt's pane fields, or for a receipt without them from
+its tmux session and socket read at check time), or that session is gone; and
+the receipt records no exit report, accepted or stopped. Only when every check
+passes does setup post the run's exit once, with a text naming the host check
+and data `requestId` `deployer-exit-RUN`, re-read the agent, and provision and
+spawn only when the hub shows RUN exited (a 409 with RUN exited counts as
+reported). It then records `exitReportedAt` in the receipt. Any check that
+fails or cannot be read refuses with its name, for example `runtime still
+running`, `pane is busy`, `receipt names another run`, `process table
+unreadable` or `the wrapper stopped reporting the exit` with the wrapper's
+reason, and posts, provisions and spawns nothing. Setup never signals a process
+and never types into or closes a pane. The report is sent only from the
+deployer's host, the one holding the receipt: on any other host setup refuses.
+Without `--expected-run-id`, and for a run the hub already shows exited, setup
+is unchanged.
+
 **Where it shows.** The private record is `runner-code.json` in the journal
 directory, mode 0600: `agentId`, `runId`, `pid`, `startedAt`, `checkedAt`,
 `state`, `reason` when refused, for `load-failed` also `checkout` (`restored`

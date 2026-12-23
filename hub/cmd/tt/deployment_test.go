@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/scs32/tailterm/hub/internal/api"
+	"github.com/scs32/tailterm/hub/internal/server"
+	"github.com/scs32/tailterm/hub/internal/store"
 	"io"
 	"io/fs"
 	"net/http"
@@ -16,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +45,267 @@ func TestDeploymentSetupUsesExactRetryJournal(t *testing.T) {
 		t.Fatal(a.Session)
 	}
 }
+
+// deployerExitHub is an isolated in-process hub with one running deployer
+// whose old wrapper recorded its runtime's exit but never reported it
+// (wi_b69128b39a67cf54). Setup's provisioning, spawn, host name and host
+// check are stubbed; nothing real is provisioned, spawned, signalled or read
+// from tmux. answer scripts the reply to each exited post, counted from 0: 0
+// passes it to the hub, forwardThenConflict passes it and then answers 409,
+// and any other value is that status.
+type deployerExitHub struct {
+	c           *api.Client
+	e           env
+	agent       api.Agent
+	host        *hostExitFixture
+	mu          sync.Mutex
+	posts       int
+	answer      func(n int) int
+	provisioned int
+	spawned     [][]string
+}
+
+const forwardThenConflict = -1
+
+func newDeployerExitHub(t *testing.T) *deployerExitHub {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	x := &deployerExitHub{answer: func(int) int { return 0 }}
+	st, err := store.Open(filepath.Join(t.TempDir(), "hub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	handler := server.New(st, func(r *http.Request) (api.Caller, error) { return api.Caller{Node: "fixture", User: "owner"}, nil })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/events") {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "unreadable fixture request", http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var req api.PostEventRequest
+			if json.Unmarshal(body, &req) == nil && req.Kind == api.EventExited {
+				x.mu.Lock()
+				answer := x.answer(x.posts)
+				x.posts++
+				x.mu.Unlock()
+				switch {
+				case answer == forwardThenConflict:
+					handler.ServeHTTP(httptest.NewRecorder(), r)
+					http.Error(w, "fixture refusal after the post landed", http.StatusConflict)
+					return
+				case answer > 0:
+					http.Error(w, "fixture refusal", answer)
+					return
+				}
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	if x.c, err = api.NewClient(srv.URL, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	task, err := x.c.CreateTask(ctx, api.CreateTaskRequest{Name: "isolated deployer exit test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x.agent, err = x.c.AddAgent(ctx, task.ID, api.AddAgentRequest{Name: "deployer", AgentID: api.NewID("agt"), Role: api.AgentRoleDeployment, Host: "Fixture-Mini", Session: "tt-deployer-host-exit", Runtime: "generic"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = x.c.PostEvent(ctx, task.ID, api.PostEventRequest{AgentID: x.agent.ID, RunID: x.agent.RunID, Kind: api.EventStarted}); err != nil {
+		t.Fatal(err)
+	}
+	x.e = env{hub: x.c.Base, task: task.ID}
+	x.host = newHostExitFixture(t, x.c.Base, task.ID, x.agent.ID, x.agent.RunID)
+	x.host.save(t)
+	restoreProvision, restoreSpawn, restoreHost, restoreCheck := provisionDeploymentPrerequisites, spawnDeploymentAgent, deploymentExitHost, deploymentExitCheck
+	t.Cleanup(func() {
+		provisionDeploymentPrerequisites, spawnDeploymentAgent, deploymentExitHost, deploymentExitCheck = restoreProvision, restoreSpawn, restoreHost, restoreCheck
+	})
+	provisionDeploymentPrerequisites = func(string, string) error { x.provisioned++; return nil }
+	spawnDeploymentAgent = func(_ env, args []string) error { x.spawned = append(x.spawned, args); return nil }
+	deploymentExitHost = func() string { return "Fixture-Mini" }
+	deploymentExitCheck = x.host.check()
+	return x
+}
+
+func (x *deployerExitHub) args() []string {
+	return []string{"--cwd", "/deployer", "--name", "deployer", "--agent-id", x.agent.ID, "--expected-run-id", x.agent.RunID, "--run", "tt deployment serve --config /private/c.json"}
+}
+
+func (x *deployerExitHub) setup() error {
+	return cmdDeployment(x.e, append(append([]string{"setup"}, x.args()...), "--prerequisites-from", "/root"))
+}
+
+func (x *deployerExitHub) exitPosts() int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.posts
+}
+
+func (x *deployerExitHub) current(t *testing.T) api.Agent {
+	t.Helper()
+	a, err := x.c.GetAgent(context.Background(), x.e.task, x.agent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func (x *deployerExitHub) exitEvents(t *testing.T) []api.Event {
+	t.Helper()
+	list, err := x.c.Events(context.Background(), x.e.task, 0, 0, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exits []api.Event
+	for _, ev := range list.Events {
+		if ev.AgentID == x.agent.ID && ev.Kind == api.EventExited {
+			exits = append(exits, ev)
+		}
+	}
+	return exits
+}
+
+// wi_b69128b39a67cf54 x1-x5: setup with the deployer's current run as
+// predecessor, which its wrapper never reported exited, posts that run's exit
+// once after the host check passes, then provisions and spawns.
+func TestDeploymentSetupReportsAnUnreportedDeployerExit(t *testing.T) {
+	x := newDeployerExitHub(t)
+	if err := x.setup(); err != nil {
+		t.Fatal(err)
+	}
+	if x.exitPosts() != 1 || x.provisioned != 1 || len(x.spawned) != 1 {
+		t.Fatalf("posts %d provisioned %d spawned %d", x.exitPosts(), x.provisioned, len(x.spawned))
+	}
+	if want := append([]string{"--role", api.AgentRoleDeployment}, x.args()...); !reflect.DeepEqual(x.spawned[0], want) {
+		t.Fatalf("spawn args %q, want %q", x.spawned[0], want)
+	}
+	if a := x.current(t); a.RunID != x.agent.RunID || a.Status != api.AgentExited {
+		t.Fatalf("the hub shows %s on %s", a.Status, a.RunID)
+	}
+	exits := x.exitEvents(t)
+	if len(exits) != 1 {
+		t.Fatalf("%d exit events", len(exits))
+	}
+	ev := exits[0]
+	if regexp.MustCompile(`^Process exited \((-?[0-9]{1,9})\)$`).MatchString(ev.Text) || !strings.Contains(ev.Text, "Fixture-Mini") || !strings.Contains(ev.Text, "runtime process 4242 is gone") {
+		t.Fatalf("exit text %q", ev.Text)
+	}
+	if ev.Data["requestId"] != "deployer-exit-"+x.agent.RunID || ev.Data["hostConfirmed"] != true || ev.Data["exitedAt"] != "2026-11-09T16:18:47Z" {
+		t.Fatalf("exit data %v", ev.Data)
+	}
+	var saved runtimeProcessReceipt
+	if err := json.Unmarshal(x.host.receiptBytes(t), &saved); err != nil || saved.ExitReportedAt.IsZero() || saved.ExitReportStopped != "" {
+		t.Fatalf("receipt %+v %v", saved, err)
+	}
+	// Run again, the run is exited: setup posts nothing and goes on.
+	if err := x.setup(); err != nil || x.exitPosts() != 1 || len(x.spawned) != 2 {
+		t.Fatalf("rerun posts %d spawned %d err %v", x.exitPosts(), len(x.spawned), err)
+	}
+}
+
+// x3: every check that fails or cannot be read refuses, names its check and
+// writes nothing: no post, no provisioning, no spawn, the receipt unchanged.
+func TestDeploymentSetupRefusesAnUnconfirmedDeployerExit(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*deployerExitHub)
+		refuse string
+	}{
+		{"live runtime", func(x *deployerExitHub) {
+			x.host.table[4242] = discoveredProcess{4242, 4300, x.host.receipt.Started, "claude"}
+		}, "runtime still running"},
+		{"busy pane", func(x *deployerExitHub) {
+			x.host.table[4500] = discoveredProcess{4500, 4300, "Tue Dec 22 08:00:00 2026", "node"}
+		}, "pane is busy"},
+		{"unreadable table", func(x *deployerExitHub) { x.host.tableErr = errors.New("ps failed") }, "process table unreadable"},
+		{"receipt of another run", func(x *deployerExitHub) {
+			x.host.receipt.Run = "run_00000000000000ff"
+			x.host.save(t)
+		}, "receipt names another run"},
+		{"stopped report", func(x *deployerExitHub) {
+			x.host.receipt.ExitReportStopped = "the receipt records no pane process of this wrapper, so its host cannot confirm the exit"
+			x.host.save(t)
+		}, "the wrapper stopped reporting the exit: the receipt records no pane process of this wrapper"},
+		{"another host", func(x *deployerExitHub) { deploymentExitHost = func() string { return "Other-Air" } }, "agent runs on Fixture-Mini, not this host Other-Air"},
+		{"no receipt on this host", func(x *deployerExitHub) {
+			if err := os.Remove(runtimeProcessPath(x.e.hub, x.agent.ID, x.agent.RunID)); err != nil {
+				t.Fatal(err)
+			}
+		}, "no readable process receipt"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newDeployerExitHub(t)
+			tc.change(x)
+			before, _ := os.ReadFile(runtimeProcessPath(x.e.hub, x.agent.ID, x.agent.RunID))
+			err := x.setup()
+			if err == nil || !strings.Contains(err.Error(), "deployment setup refused: "+tc.refuse) || !strings.Contains(err.Error(), "nothing was posted or spawned") {
+				t.Fatalf("err %v, want the refusal %q", err, tc.refuse)
+			}
+			if x.exitPosts() != 0 || x.provisioned != 0 || len(x.spawned) != 0 {
+				t.Fatalf("posts %d provisioned %d spawned %d", x.exitPosts(), x.provisioned, len(x.spawned))
+			}
+			if after, _ := os.ReadFile(runtimeProcessPath(x.e.hub, x.agent.ID, x.agent.RunID)); !bytes.Equal(before, after) {
+				t.Fatal("a refusal changed the receipt")
+			}
+			if a := x.current(t); a.Status == api.AgentExited || len(x.exitEvents(t)) != 0 {
+				t.Fatalf("a refusal wrote the exit: %s", a.Status)
+			}
+		})
+	}
+}
+
+// x2, x3: an exited run posts nothing; a 409 with the hub showing the run
+// exited counts as reported; a 409 with the run not exited refuses.
+func TestDeploymentSetupExitReportConflicts(t *testing.T) {
+	t.Run("an exited run posts nothing", func(t *testing.T) {
+		x := newDeployerExitHub(t)
+		if _, err := x.c.PostEvent(context.Background(), x.e.task, api.PostEventRequest{AgentID: x.agent.ID, RunID: x.agent.RunID, Kind: api.EventExited, Text: "Process exited (0)"}); err != nil {
+			t.Fatal(err)
+		}
+		posted := x.exitPosts()
+		x.host.table[4242] = discoveredProcess{4242, 4300, x.host.receipt.Started, "claude"} // would refuse if checked
+		if err := x.setup(); err != nil || x.exitPosts() != posted || x.provisioned != 1 || len(x.spawned) != 1 {
+			t.Fatalf("posts %d of %d spawned %d err %v", x.exitPosts(), posted, len(x.spawned), err)
+		}
+	})
+	t.Run("a 409 with the run exited goes on", func(t *testing.T) {
+		x := newDeployerExitHub(t)
+		x.answer = func(int) int { return forwardThenConflict }
+		if err := x.setup(); err != nil || x.exitPosts() != 1 || x.provisioned != 1 || len(x.spawned) != 1 {
+			t.Fatalf("posts %d spawned %d err %v", x.exitPosts(), len(x.spawned), err)
+		}
+		if a := x.current(t); a.Status != api.AgentExited || len(x.exitEvents(t)) != 1 {
+			t.Fatal(a.Status)
+		}
+	})
+	t.Run("a 409 with the run not exited refuses", func(t *testing.T) {
+		x := newDeployerExitHub(t)
+		x.answer = func(int) int { return http.StatusConflict }
+		before := x.host.receiptBytes(t)
+		err := x.setup()
+		if err == nil || !strings.Contains(err.Error(), "refused the exit report") || x.exitPosts() != 1 || x.provisioned != 0 || len(x.spawned) != 0 {
+			t.Fatalf("posts %d spawned %d err %v", x.exitPosts(), len(x.spawned), err)
+		}
+		if a := x.current(t); a.Status == api.AgentExited || !bytes.Equal(before, x.host.receiptBytes(t)) {
+			t.Fatal("the refused report was recorded", a.Status)
+		}
+	})
+	t.Run("a lost response is unconfirmed and spawns nothing", func(t *testing.T) {
+		x := newDeployerExitHub(t)
+		x.answer = func(int) int { return http.StatusBadGateway }
+		if err := x.setup(); err == nil || !strings.Contains(err.Error(), "unconfirmed") || x.provisioned != 0 || len(x.spawned) != 0 {
+			t.Fatalf("spawned %d err %v", len(x.spawned), err)
+		}
+	})
+}
+
 func TestDeploymentBriefingPreservesHandlerBoundary(t *testing.T) {
 	b := deploymentBriefing()
 	for _, text := range []string{"Never read or mutate work-item APIs", "exact-SHA", "private host credential", "persistent", "handler"} {

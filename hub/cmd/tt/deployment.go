@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/scs32/tailterm/hub/internal/api"
+	"github.com/scs32/tailterm/hub/internal/spawn"
 	"io"
 	"io/fs"
 	"net/http"
@@ -526,6 +527,7 @@ func deploymentRetry(entry, job, reason string, restored []string) (*api.Release
 var (
 	provisionDeploymentPrerequisites = provisionPrerequisites
 	spawnDeploymentAgent             = cmdSpawn
+	deploymentExitHost               = spawn.Host
 )
 
 // deploymentSetup provisions the matrix prerequisites the runner needs to
@@ -533,12 +535,14 @@ var (
 // them from --prerequisites-from, before it spawns the role. Nothing is
 // spawned when either flag is missing or provisioning fails.
 func deploymentSetup(e env, args []string) error {
-	var source, checkout string
+	var source, checkout, agentID, expectedRun string
+	target := e
 	rest := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		name, value, inline := strings.Cut(args[i], "=")
-		switch strings.TrimLeft(name, "-") {
-		case "prerequisites-from", "cwd":
+		flagName := strings.TrimLeft(name, "-")
+		switch flagName {
+		case "prerequisites-from", "cwd", "agent-id", "expected-run-id", "task", "hub":
 			if !strings.HasPrefix(name, "-") {
 				break
 			}
@@ -549,12 +553,24 @@ func deploymentSetup(e env, args []string) error {
 				i++
 				value = args[i]
 			}
-			if strings.TrimLeft(name, "-") == "cwd" {
-				checkout = value
-				rest = append(rest, "--cwd", value)
-			} else {
+			// Only the prerequisites source is setup's own; the rest pass on
+			// to spawn unchanged.
+			switch flagName {
+			case "prerequisites-from":
 				source = value
+				continue
+			case "cwd":
+				checkout = value
+			case "agent-id":
+				agentID = value
+			case "expected-run-id":
+				expectedRun = value
+			case "task":
+				target.task = value
+			case "hub":
+				target.hub = value
 			}
+			rest = append(rest, "--"+flagName, value)
 			continue
 		}
 		rest = append(rest, args[i])
@@ -562,10 +578,87 @@ func deploymentSetup(e env, args []string) error {
 	if checkout == "" || source == "" {
 		return errors.New("usage: tt deployment setup --cwd DEPLOYER_CHECKOUT --prerequisites-from SOURCE_CHECKOUT [spawn flags]")
 	}
+	if expectedRun != "" {
+		if err := confirmDeployerExit(target, agentID, expectedRun); err != nil {
+			return err
+		}
+	}
 	if err := provisionDeploymentPrerequisites(checkout, source); err != nil {
 		return err
 	}
 	return spawnDeploymentAgent(e, append([]string{"--role", api.AgentRoleDeployment}, rest...))
+}
+
+// confirmDeployerExit reports the exit of the deployer's predecessor run
+// when its wrapper never did (wi_b69128b39a67cf54). It acts only when the hub
+// shows that exact run of the agent neither exited nor closed; otherwise
+// setup goes on unchanged, and spawn makes its own checks. It then runs
+// deploymentExitCheck on this host, the host that holds the run's receipt,
+// and posts the run's exit once only when every check passes. It returns nil
+// only when the hub shows the run exited; any failed or unreadable check
+// refuses before any hub write, provisioning or spawn.
+func confirmDeployerExit(e env, agentID, run string) error {
+	if !api.ValidID(agentID, "agt") || !runIDPattern.MatchString(run) {
+		return nil // spawn refuses these itself, before any hub write.
+	}
+	task, err := e.requireTask()
+	if err != nil {
+		return err
+	}
+	c, err := e.client(5 * time.Second)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), max(30*time.Second, minCommandTimeout))
+	defer cancel()
+	a, err := c.GetAgent(ctx, task, agentID)
+	var missing *api.HTTPError
+	if errors.As(err, &missing) && missing.Status == http.StatusNotFound {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("deployment setup: cannot read agent %s: %w", agentID, err)
+	}
+	if a.RunID != run || a.Status == api.AgentExited || a.Status == api.AgentClosed {
+		return nil
+	}
+	refuse := func(check string) error {
+		return fmt.Errorf("deployment setup refused: %s; nothing was posted or spawned", check)
+	}
+	if a.Role != api.AgentRoleDeployment {
+		return refuse("agent " + agentID + " is not the deployer")
+	}
+	host := deploymentExitHost()
+	if a.Host != host {
+		return refuse(fmt.Sprintf("agent runs on %s, not this host %s; its exit is reported only from that host", a.Host, host))
+	}
+	receipt, pane, err := deploymentExitCheck.confirm(ctx, e.hub, task, agentID, run)
+	if err != nil {
+		return refuse(err.Error())
+	}
+	text := fmt.Sprintf("Process exit confirmed on %s by tt deployment setup: runtime process %d is gone and %s (the wrapper did not report it)", host, receipt.PID, pane)
+	data := map[string]any{"requestId": "deployer-exit-" + run, "hostConfirmed": true, "pid": receipt.PID, "exitedAt": receipt.ExitedAt.UTC().Format(time.RFC3339)}
+	_, err = c.PostEvent(ctx, task, api.PostEventRequest{Kind: api.EventExited, AgentID: agentID, RunID: run, Text: text, Data: data})
+	var refused *api.HTTPError
+	if err != nil && !(errors.As(err, &refused) && refused.Status == http.StatusConflict) {
+		return fmt.Errorf("deployment setup: the exit report for %s is unconfirmed, nothing was spawned; run setup again: %w", run, err)
+	}
+	// A 409 may be this report's own earlier post, its response lost: the
+	// hub then already holds the run's exit. Only that counts.
+	after, readErr := c.GetAgent(ctx, task, agentID)
+	if readErr != nil {
+		return fmt.Errorf("deployment setup: cannot confirm the exit of %s, nothing was spawned; run setup again: %w", run, readErr)
+	}
+	if after.RunID != run || after.Status != api.AgentExited {
+		if err != nil {
+			return fmt.Errorf("deployment setup: the hub refused the exit report of %s and shows %s on %s; nothing was spawned: %w", run, after.Status, after.RunID, err)
+		}
+		return fmt.Errorf("deployment setup: the hub shows %s on %s after the exit report of %s; nothing was spawned", after.Status, after.RunID, run)
+	}
+	if err := recordHostExitReport(e.hub, task, agentID, run, time.Now()); err != nil {
+		fmt.Fprintf(os.Stderr, "tt: the hub holds the exit of %s, but its receipt was not updated: %v\n", run, err)
+	}
+	return nil
 }
 
 // serveRunner runs the checkout's release runner and passes SIGTERM and

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1093,4 +1094,206 @@ func TestWrapperExitReportWaitsForIdleShell(t *testing.T) {
 			t.Fatal("an unreadable table was read")
 		}
 	})
+}
+
+// hostExitFixture is a deployer run whose wrapper predates pane receipts
+// (wi_b69128b39a67cf54): its receipt records the runtime's exit but no pane
+// process and no shell, and no exit report. The process table and the tmux
+// read are synthetic; no real ps or tmux runs.
+type hostExitFixture struct {
+	hub, task, agent, run string
+	receipt               runtimeProcessReceipt
+	table                 map[int]discoveredProcess
+	tableErr              error
+	panes                 []string
+	tmuxErr               error
+	tmuxCalls             [][]string
+}
+
+func newHostExitFixture(t *testing.T, hub, task, agent, run string) *hostExitFixture {
+	t.Helper()
+	t.Setenv("TAILTERM_RELAY_STATE", t.TempDir())
+	f := &hostExitFixture{hub: hub, task: task, agent: agent, run: run}
+	f.receipt = runtimeProcessReceipt{Hub: hub, Task: task, Agent: agent, Run: run, Session: "tt-deployer-host-exit", Socket: "synthetic-host-exit", PID: 4242, Started: "Mon Nov  9 08:00:00 2026",
+		ExitedAt: time.Date(2026, 11, 9, 16, 18, 47, 0, time.UTC)}
+	shellStarted := f.receipt.ExitedAt.Add(time.Second).In(time.Local).Format("Mon Jan _2 15:04:05 2006")
+	f.table = map[int]discoveredProcess{
+		1:    {1, 0, "Sat Aug 22 19:33:24 2026", "/sbin/launchd"},
+		4200: {4200, 1, "Fri Oct  9 06:00:00 2026", "/Users/fixture/.local/bin/tt"},
+		4300: {4300, 4200, shellStarted, "-zsh"},
+	}
+	f.panes = []string{f.pane("4200", nil)}
+	return f
+}
+
+// pane is one row of the session's tmux pane list, changed by change.
+func (f *hostExitFixture) pane(pid string, change func([]string)) string {
+	row := []string{"$7", "1700000000", f.receipt.Session, f.hub, f.task, f.agent, f.run, pid}
+	if change != nil {
+		change(row)
+	}
+	b, _ := json.Marshal(row)
+	return string(b)
+}
+
+func (f *hostExitFixture) save(t *testing.T) {
+	t.Helper()
+	if err := writePrivateJSON(runtimeProcessPath(f.hub, f.agent, f.run), f.receipt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *hostExitFixture) receiptBytes(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(runtimeProcessPath(f.hub, f.agent, f.run))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func (f *hostExitFixture) check() hostExitCheck {
+	return hostExitCheck{
+		table: func(context.Context) (map[int]discoveredProcess, error) {
+			if f.tableErr != nil {
+				return nil, f.tableErr
+			}
+			return f.table, nil
+		},
+		tmux: func(_ context.Context, socket string, args ...string) ([]byte, error) {
+			f.tmuxCalls = append(f.tmuxCalls, append([]string{socket}, args...))
+			if f.tmuxErr != nil {
+				return nil, f.tmuxErr
+			}
+			return []byte(strings.Join(f.panes, "\n") + "\n"), nil
+		},
+	}
+}
+
+// wi_b69128b39a67cf54 x1(c), x3, x5: the host check of a receipt with no pane
+// fields reads the receipt's session on its own socket, and passes only for
+// one pane holding the tt wrapper and an idle login shell, or no session.
+func TestHostExitCheckWithoutPaneFields(t *testing.T) {
+	const hub, task, agent, run = "https://synthetic.invalid", "tsk_0123456789abcdef", "agt_0123456789abcdef", "run_0123456789abcdef"
+	gone := &exec.ExitError{Stderr: []byte("can't find session: tt-deployer-host-exit\n")}
+	cases := []struct {
+		name   string
+		change func(*hostExitFixture)
+		pane   string // the pane state on a pass
+		refuse string // the named check on a refusal
+	}{
+		{"one pane, the wrapper and an idle login shell", func(*hostExitFixture) {}, hostExitPaneIdle, ""},
+		{"the runtime pid now names another process", func(f *hostExitFixture) {
+			f.table[4242] = discoveredProcess{4242, 1, "Tue Dec 22 08:00:00 2026", "/usr/bin/other"}
+		}, hostExitPaneIdle, ""},
+		{"a recorded shell without pane fields", func(f *hostExitFixture) { f.receipt.Shell = "/bin/zsh" }, hostExitPaneIdle, ""},
+		{"the session is gone", func(f *hostExitFixture) { f.tmuxErr = gone }, hostExitPaneGone, ""},
+		{"the tmux server is gone", func(f *hostExitFixture) {
+			f.tmuxErr = &exec.ExitError{Stderr: []byte("no server running on /private/tmp/tmux-501/synthetic-host-exit\n")}
+		}, hostExitPaneGone, ""},
+		{"runtime still running", func(f *hostExitFixture) {
+			f.table[4242] = discoveredProcess{4242, 4300, f.receipt.Started, "claude"}
+		}, "", "runtime still running (pid 4242)"},
+		{"process table unreadable", func(f *hostExitFixture) { f.tableErr = errors.New("ps failed") }, "", "process table unreadable"},
+		{"two panes", func(f *hostExitFixture) { f.panes = append(f.panes, f.pane("4400", nil)) }, "", "pane is busy: the session has 2 panes, not one"},
+		{"the pane process is not tt", func(f *hostExitFixture) {
+			f.table[4200] = discoveredProcess{4200, 1, "Fri Oct  9 06:00:00 2026", "/bin/zsh"}
+		}, "", "pane is busy: pane process 4200 is not the tt wrapper"},
+		{"a process runs under the shell", func(f *hostExitFixture) {
+			f.table[4500] = discoveredProcess{4500, 4300, "Tue Dec 22 08:00:00 2026", "claude"}
+		}, "", "pane is busy: process 4500 runs under the pane's shell"},
+		{"the shell started before the exit", func(f *hostExitFixture) {
+			f.table[4300] = discoveredProcess{4300, 4200, "Fri Oct  9 06:00:01 2026", "-zsh"}
+		}, "", "pane could not be confirmed idle: process 4300 in the pane started before the recorded exit"},
+		{"no shell recorded and the child is no login shell", func(f *hostExitFixture) {
+			f.table[4300] = discoveredProcess{4300, 4200, f.table[4300].started, "zsh"}
+		}, "", "pane is busy: pane process 4200 holds no single login shell"},
+		{"the session is another run's", func(f *hostExitFixture) {
+			f.panes = []string{f.pane("4200", func(r []string) { r[6] = "run_00000000000000ff" })}
+		}, "", "tmux session tt-deployer-host-exit is not the run's own"},
+		{"the session is not the recorded one", func(f *hostExitFixture) { f.receipt.SessionID = "$9" }, "", "tmux session tt-deployer-host-exit is not the run's own"},
+		{"another tmux error", func(f *hostExitFixture) {
+			f.tmuxErr = &exec.ExitError{Stderr: []byte("server exited unexpectedly\n")}
+		}, "", "tmux session unreadable"},
+		{"a cut row read twice", func(f *hostExitFixture) { f.panes = []string{`["$7","1700000000"`} }, "", "tmux session unreadable"},
+		{"a receipt of another run", func(f *hostExitFixture) { f.receipt.Run = "run_00000000000000ff" }, "", "receipt names another run"},
+		{"a receipt with no exit", func(f *hostExitFixture) { f.receipt.ExitedAt = time.Time{} }, "", "receipt records no exit"},
+		{"a stopped report", func(f *hostExitFixture) { f.receipt.ExitReportStopped = "the hub refused the exit report: 400 bad" }, "", "the wrapper stopped reporting the exit: the hub refused the exit report: 400 bad"},
+		{"a report already accepted", func(f *hostExitFixture) { f.receipt.ExitReportedAt = f.receipt.ExitedAt.Add(time.Minute) }, "", "receipt records the exit report accepted at 2026-11-09T16:19:47Z"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHostExitFixture(t, hub, task, agent, run)
+			tc.change(f)
+			f.save(t)
+			before := f.receiptBytes(t)
+			_, pane, err := f.check().confirm(context.Background(), hub, task, agent, run)
+			var refusal *hostExitRefusal
+			if tc.refuse == "" {
+				if err != nil || pane != tc.pane {
+					t.Fatalf("pane %q err %v, want %q", pane, err, tc.pane)
+				}
+			} else if !errors.As(err, &refusal) || !strings.HasPrefix(err.Error(), tc.refuse) || pane != "" {
+				t.Fatalf("err %v pane %q, want the refusal %q", err, pane, tc.refuse)
+			}
+			if !bytes.Equal(before, f.receiptBytes(t)) {
+				t.Fatal("the check changed the receipt")
+			}
+			for _, call := range f.tmuxCalls {
+				if call[0] != "synthetic-host-exit" || !reflect.DeepEqual(call[1:6], []string{"list-panes", "-s", "-t", "=tt-deployer-host-exit", "-F"}) {
+					t.Fatalf("tmux read %q, not the receipt's own session and socket", call)
+				}
+			}
+			if len(f.tmuxCalls) > 2 {
+				t.Fatalf("%d tmux reads", len(f.tmuxCalls))
+			}
+		})
+	}
+}
+
+// With the receipt's pane fields the check is idleShellTree, as deliver uses
+// it, and reads no tmux session.
+func TestHostExitCheckWithPaneFieldsUsesIdleShellTree(t *testing.T) {
+	const hub, task, agent, run = "https://synthetic.invalid", "tsk_0123456789abcdef", "agt_0123456789abcdef", "run_0123456789abcdef"
+	f := newHostExitFixture(t, hub, task, agent, run)
+	f.receipt.PanePID, f.receipt.PaneStarted, f.receipt.Shell = 4200, f.table[4200].started, "/bin/zsh"
+	f.save(t)
+	if _, pane, err := f.check().confirm(context.Background(), hub, task, agent, run); err != nil || pane != hostExitPaneIdle || len(f.tmuxCalls) != 0 {
+		t.Fatal(pane, err, f.tmuxCalls)
+	}
+	f.table[4500] = discoveredProcess{4500, 4300, "Tue Dec 22 08:00:00 2026", "claude"}
+	if _, _, err := f.check().confirm(context.Background(), hub, task, agent, run); err == nil || err.Error() != "pane is busy: process 4500 runs under the pane's shell" || len(f.tmuxCalls) != 0 {
+		t.Fatal(err, f.tmuxCalls)
+	}
+}
+
+// Setup records only ExitReportedAt, the wrapper's own field, and only once.
+func TestRecordHostExitReportWritesOnlyTheReportTime(t *testing.T) {
+	const hub, task, agent, run = "https://synthetic.invalid", "tsk_0123456789abcdef", "agt_0123456789abcdef", "run_0123456789abcdef"
+	f := newHostExitFixture(t, hub, task, agent, run)
+	f.save(t)
+	accepted := f.receipt.ExitedAt.Add(30 * time.Minute)
+	if err := recordHostExitReport(hub, task, agent, run, accepted); err != nil {
+		t.Fatal(err)
+	}
+	var saved runtimeProcessReceipt
+	first := f.receiptBytes(t)
+	if err := json.Unmarshal(first, &saved); err != nil {
+		t.Fatal(err)
+	}
+	want := f.receipt
+	want.ExitReportedAt = accepted
+	if !reflect.DeepEqual(saved, want) {
+		t.Fatalf("saved %+v, want %+v", saved, want)
+	}
+	if err := recordHostExitReport(hub, task, agent, run, accepted.Add(time.Hour)); err != nil || !bytes.Equal(first, f.receiptBytes(t)) {
+		t.Fatal("a second record changed the receipt", err)
+	}
+	other := newHostExitFixture(t, hub, task, agent, run)
+	other.receipt.Run = "run_00000000000000ff"
+	other.save(t)
+	before := other.receiptBytes(t)
+	if err := recordHostExitReport(hub, task, agent, run, accepted); err != nil || !bytes.Equal(before, other.receiptBytes(t)) {
+		t.Fatal("a receipt of another run was changed", err)
+	}
 }
