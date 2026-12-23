@@ -1716,6 +1716,124 @@ export async function exerciseTaskRestore(page, hub, ssh) {
     assert.deepEqual(hubWrites(from, H.id), [], "a2: still no hub call");
     assert.equal(JSON.stringify(runs()), runsBefore);
 
+    // e4 (wi_c9c6a0649cfef712): the first Escape lands after a keyboard
+    // choice and before the pane that choice opens takes the focus; the
+    // second comes once the pane is open. Enter and the first Escape go to
+    // the menu in one task, so the pane always opens between the two. The
+    // pane may not keep the keyboard while the menu is open: the first Escape
+    // returns one level, the second closes the menu, and neither reaches a
+    // terminal. Nothing here clicks while the menu is open.
+    await homeTab.click();
+    await waitFor(async () => {
+      if (!(await menu(0).count())) {
+        await homeMenu.focus();
+        await page.keyboard.press("Enter");
+        return false;
+      }
+      return await page.evaluate(
+        () =>
+          document.activeElement ===
+          document.querySelector(
+            '.terminal-menu[data-level="0"] [data-menu-key]',
+          ),
+      );
+    }, "e4: keyboard opening focuses the first row");
+    await page.keyboard.press("ArrowRight");
+    await waitFor(
+      async () => (await labels(1)).join() === "ho-lead,ho-builder",
+      "e4: ArrowRight opens the item's agents",
+    );
+    await page.keyboard.press("ArrowDown");
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.dataset.menuKey),
+      `a:${builder.id}`,
+      "e4: focus on the builder's row",
+    );
+    const firstEscape = await page.evaluate(() => {
+      window.__menuEscapes = [];
+      window.__menuEscapeSpy = (event) => {
+        if (event.key === "Escape")
+          window.__menuEscapes.push(
+            event.target.closest?.(".terminal-instance") ? "terminal" : "menu",
+          );
+      };
+      document.addEventListener("keydown", window.__menuEscapeSpy, true);
+      const key = (name) =>
+        document.activeElement.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: name,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      key("Enter");
+      key("Escape");
+      return {
+        focus: document.activeElement?.dataset.menuKey,
+        menus: document.querySelectorAll(".terminal-menu").length,
+        panes: [...document.querySelectorAll(".pane-header .pane-label")].some(
+          (el) => el.innerText.split(" · ").at(-2) === "ho-builder",
+        ),
+      };
+    });
+    assert.deepEqual(
+      firstEscape,
+      { focus: `s:${ITEM_A}`, menus: 1, panes: false },
+      "e4: the first Escape returns to the item row before the pane opens",
+    );
+    await waitFor(
+      () =>
+        page
+          .locator(".pane-header:not([data-home]) .pane-label")
+          .evaluateAll((els) =>
+            els.some((el) => {
+              const parts = el.innerText.split(" · ");
+              return (
+                parts.at(-2) === "ho-builder" && parts.at(-1) === "Connected"
+              );
+            }),
+          ),
+      "e4: the builder pane opens while the menu is open",
+    );
+    // The pane focuses its terminal a frame after it opens.
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        ),
+    );
+    await sleep(500);
+    const focusAfterOpen = await page.evaluate(
+      () => document.activeElement?.dataset.menuKey || "outside the menu",
+    );
+    await page.keyboard.press("Escape");
+    await sleep(300);
+    assert.deepEqual(
+      {
+        focusAfterOpen,
+        menus: await menu(0).count(),
+        escapes: await page.evaluate(() => {
+          document.removeEventListener("keydown", window.__menuEscapeSpy, true);
+          return window.__menuEscapes;
+        }),
+      },
+      { focusAfterOpen: `s:${ITEM_A}`, menus: 0, escapes: ["menu", "menu"] },
+      "e4: the opened pane did not keep the keyboard, the second Escape closed the menu and no Escape reached a terminal",
+    );
+    // Remove the builder again: the handler alone is shown, as before.
+    await homeMenu.click();
+    await row(0, TITLE_A).click();
+    await row(1, "ho-builder").click();
+    await waitFor(
+      async () => !(await checked(1, "ho-builder")),
+      "e4: the builder is removed again",
+    );
+    await closeMenu();
+    await waitFor(async () => {
+      tabs = await inventory();
+      return sessionsOf(tabs, "helper-only")?.join() === "ho-handler";
+    }, "e4: only the handler is left in the project tab");
+
     // a3/f2: an item whose title read fails is named by its id until a
     // background retry reads it, without a reload or reopening the menu.
     // Closed agents and the helper are never listed.

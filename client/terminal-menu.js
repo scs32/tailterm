@@ -8,7 +8,8 @@
 // Keyboard: ArrowDown/ArrowUp move, Enter/Space/ArrowRight open a sub-menu,
 // ArrowLeft or Escape return to its row, Escape on the first level closes the
 // menu and returns focus to the button that opened it. Tab or a click
-// outside closes it.
+// outside closes it. After a keyboard choice the keyboard stays in the open
+// menu, even when the pane that choice opens focuses its terminal later.
 const esc = (s) =>
   String(s ?? "").replace(
     /[&<>"']/g,
@@ -24,6 +25,10 @@ export function createTerminalMenu({ root = () => document.body } = {}) {
   let anchor = null;
   let label = "";
   let onClose = null;
+  // {level, key}: the menu row that last had focus since a keyboard choice
+  // (wi_c9c6a0649cfef712). Set while the menu is open; a pointer press in the
+  // menu clears it, so pointer choices still let the pane take the focus.
+  let keep = null;
 
   const narrow = () => window.innerWidth < 600;
   const isOpen = () => levels.length > 0;
@@ -32,7 +37,9 @@ export function createTerminalMenu({ root = () => document.body } = {}) {
     if (!isOpen()) return;
     for (const level of levels) level.el.remove();
     levels = [];
+    keep = null;
     document.removeEventListener("pointerdown", outside, true);
+    document.removeEventListener("focusin", focusin, true);
     anchor?.setAttribute("aria-expanded", "false");
     if (focusAnchor && anchor?.isConnected) anchor.focus();
     anchor = null;
@@ -41,9 +48,32 @@ export function createTerminalMenu({ root = () => document.body } = {}) {
     done?.();
   }
   function outside(event) {
-    if (levels.some((level) => level.el.contains(event.target))) return;
+    if (levels.some((level) => level.el.contains(event.target))) {
+      keep = null;
+      return;
+    }
     if (anchor?.contains(event.target)) return;
     close();
+  }
+  // A pane opened by a keyboard choice focuses its terminal a frame later,
+  // or in a later reconcile once the choice itself has finished. While the
+  // menu is open, focus that lands in a terminal (.terminal-instance holds
+  // the terminal and its history view) goes back to the menu row that last
+  // had it: the chosen row, or the row an Escape returned to. Other targets,
+  // such as a sign-in prompt, keep their focus.
+  function focusin(event) {
+    const at = levels.findIndex((level) => level.el.contains(event.target));
+    if (at >= 0) {
+      const key = event.target.dataset?.menuKey;
+      if (keep && key) keep = { level: at, key };
+      return;
+    }
+    if (!keep || !event.target.closest?.(".terminal-instance")) return;
+    (
+      levels[keep.level]?.el.querySelector(
+        `[data-menu-key="${CSS.escape(keep.key)}"]`,
+      ) || levels.at(-1)?.el.querySelector("[data-menu-key]")
+    )?.focus({ preventScroll: true });
   }
 
   function rowHTML(row) {
@@ -154,6 +184,7 @@ export function createTerminalMenu({ root = () => document.body } = {}) {
       return;
     }
     closeFrom(index + 1);
+    if (keyboard) keep = { level: index, key: row.key };
     button.disabled = true;
     const refocus = () =>
       levels[index]?.el
@@ -271,6 +302,7 @@ export function createTerminalMenu({ root = () => document.body } = {}) {
     button.setAttribute("aria-expanded", "true");
     addLevel(rows, "", label, empty);
     document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", focusin, true);
     if (keyboard) {
       // A pane activated just before may focus its terminal a frame later.
       const first = () => {
