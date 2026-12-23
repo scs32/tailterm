@@ -113,7 +113,7 @@ func FormatDecisionRequest(req DecisionRequest) string {
 	if req.Category != "" && req.Category != RequestCategoryDecision {
 		out.WriteString("\n\nCategory: " + req.Category)
 	}
-	out.WriteString("\n\nAnswer this decision on the Board. A recommendation is not a submitted answer.")
+	out.WriteString("\n\nAnswer this decision on the Board or from its Discord card. A recommendation is not a submitted answer.")
 	return out.String()
 }
 

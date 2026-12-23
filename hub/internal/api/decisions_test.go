@@ -54,3 +54,22 @@ func TestDecisionClientReadsEscapedAnsweredPage(t *testing.T) {
 		t.Fatalf("escaped answered page truncated: records=%d err=%v", len(got.Decisions), err)
 	}
 }
+
+func TestFormatDecisionRequestNamesBothAnswerRoutes(t *testing.T) {
+	question := DecisionRequest{
+		Question:             "Ship it?",
+		Options:              []DecisionOption{{ID: "yes", Label: "Ship", Description: "Release today."}, {ID: "no", Label: "Wait", Description: "Hold for a day."}},
+		RecommendedOptionID:  "yes",
+		RecommendationReason: "Tests pass.",
+		Category:             RequestCategoryDeploy,
+	}
+	want := "Decision requested: Ship it?" +
+		"\n\nyes: Ship (Recommended)\nRelease today." +
+		"\n\nno: Wait\nHold for a day." +
+		"\n\nRecommendation: Tests pass." +
+		"\n\nCategory: deploy" +
+		"\n\nAnswer this decision on the Board or from its Discord card. A recommendation is not a submitted answer."
+	if got := FormatDecisionRequest(question); got != want {
+		t.Fatalf("decision text:\n got %q\nwant %q", got, want)
+	}
+}
