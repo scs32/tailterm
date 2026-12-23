@@ -1099,14 +1099,15 @@ func TestWrapperExitReportWaitsForIdleShell(t *testing.T) {
 // hostExitFixture is a deployer run whose wrapper predates pane receipts
 // (wi_b69128b39a67cf54): its receipt records the runtime's exit but no pane
 // process and no shell, and no exit report. The process table and the tmux
-// read are synthetic; no real ps or tmux runs.
+// reads are synthetic; no real ps or tmux runs. hasErr and listErr are the
+// errors of has-session and list-panes, with the stderr tmux 3.7b prints.
 type hostExitFixture struct {
 	hub, task, agent, run string
 	receipt               runtimeProcessReceipt
 	table                 map[int]discoveredProcess
 	tableErr              error
 	panes                 []string
-	tmuxErr               error
+	hasErr, listErr       error
 	tmuxCalls             [][]string
 }
 
@@ -1162,8 +1163,11 @@ func (f *hostExitFixture) check() hostExitCheck {
 		},
 		tmux: func(_ context.Context, socket string, args ...string) ([]byte, error) {
 			f.tmuxCalls = append(f.tmuxCalls, append([]string{socket}, args...))
-			if f.tmuxErr != nil {
-				return nil, f.tmuxErr
+			if len(args) > 0 && args[0] == "has-session" {
+				return nil, f.hasErr
+			}
+			if f.listErr != nil {
+				return nil, f.listErr
 			}
 			return []byte(strings.Join(f.panes, "\n") + "\n"), nil
 		},
@@ -1175,7 +1179,14 @@ func (f *hostExitFixture) check() hostExitCheck {
 // one pane holding the tt wrapper and an idle login shell, or no session.
 func TestHostExitCheckWithoutPaneFields(t *testing.T) {
 	const hub, task, agent, run = "https://synthetic.invalid", "tsk_0123456789abcdef", "agt_0123456789abcdef", "run_0123456789abcdef"
-	gone := &exec.ExitError{Stderr: []byte("can't find session: tt-deployer-host-exit\n")}
+	// The real stderr of tmux 3.7b, read on an isolated socket: has-session
+	// of a missing session while the server runs, list-panes -s of the same
+	// target, and either read with no server on the socket.
+	missing := func(f *hostExitFixture) {
+		f.hasErr = &exec.ExitError{Stderr: []byte("can't find session: tt-deployer-host-exit\n")}
+		f.listErr = &exec.ExitError{Stderr: []byte("can't find window: tt-deployer-host-exit\n")}
+	}
+	noServer := &exec.ExitError{Stderr: []byte("error connecting to /private/tmp/tmux-501/synthetic-host-exit (No such file or directory)\n")}
 	cases := []struct {
 		name   string
 		change func(*hostExitFixture)
@@ -1187,10 +1198,11 @@ func TestHostExitCheckWithoutPaneFields(t *testing.T) {
 			f.table[4242] = discoveredProcess{4242, 1, "Tue Dec 22 08:00:00 2026", "/usr/bin/other"}
 		}, hostExitPaneIdle, ""},
 		{"a recorded shell without pane fields", func(f *hostExitFixture) { f.receipt.Shell = "/bin/zsh" }, hostExitPaneIdle, ""},
-		{"the session is gone", func(f *hostExitFixture) { f.tmuxErr = gone }, hostExitPaneGone, ""},
-		{"the tmux server is gone", func(f *hostExitFixture) {
-			f.tmuxErr = &exec.ExitError{Stderr: []byte("no server running on /private/tmp/tmux-501/synthetic-host-exit\n")}
-		}, hostExitPaneGone, ""},
+		{"the session is gone on a running server", missing, hostExitPaneGone, ""},
+		{"the tmux server is gone", func(f *hostExitFixture) { f.hasErr, f.listErr = noServer, noServer }, hostExitPaneGone, ""},
+		{"the session ends between the reads", func(f *hostExitFixture) {
+			f.listErr = &exec.ExitError{Stderr: []byte("can't find window: tt-deployer-host-exit\n")}
+		}, "", "tmux session unreadable"},
 		{"runtime still running", func(f *hostExitFixture) {
 			f.table[4242] = discoveredProcess{4242, 4300, f.receipt.Started, "claude"}
 		}, "", "runtime still running (pid 4242)"},
@@ -1213,8 +1225,9 @@ func TestHostExitCheckWithoutPaneFields(t *testing.T) {
 		}, "", "tmux session tt-deployer-host-exit is not the run's own"},
 		{"the session is not the recorded one", func(f *hostExitFixture) { f.receipt.SessionID = "$9" }, "", "tmux session tt-deployer-host-exit is not the run's own"},
 		{"another tmux error", func(f *hostExitFixture) {
-			f.tmuxErr = &exec.ExitError{Stderr: []byte("server exited unexpectedly\n")}
+			f.hasErr = &exec.ExitError{Stderr: []byte("server exited unexpectedly\n")}
 		}, "", "tmux session unreadable"},
+		{"tmux cannot run", func(f *hostExitFixture) { f.hasErr = exec.ErrNotFound }, "", "tmux session unreadable"},
 		{"a cut row read twice", func(f *hostExitFixture) { f.panes = []string{`["$7","1700000000"`} }, "", "tmux session unreadable"},
 		{"a receipt of another run", func(f *hostExitFixture) { f.receipt.Run = "run_00000000000000ff" }, "", "receipt names another run"},
 		{"a receipt with no exit", func(f *hostExitFixture) { f.receipt.ExitedAt = time.Time{} }, "", "receipt records no exit"},
@@ -1239,12 +1252,14 @@ func TestHostExitCheckWithoutPaneFields(t *testing.T) {
 			if !bytes.Equal(before, f.receiptBytes(t)) {
 				t.Fatal("the check changed the receipt")
 			}
-			for _, call := range f.tmuxCalls {
-				if call[0] != "synthetic-host-exit" || !reflect.DeepEqual(call[1:6], []string{"list-panes", "-s", "-t", "=tt-deployer-host-exit", "-F"}) {
-					t.Fatalf("tmux read %q, not the receipt's own session and socket", call)
+			for i, call := range f.tmuxCalls {
+				has := []string{"synthetic-host-exit", "has-session", "-t", "=tt-deployer-host-exit"}
+				list := []string{"synthetic-host-exit", "list-panes", "-s", "-t", "=tt-deployer-host-exit", "-F"}
+				if (i == 0 && !reflect.DeepEqual(call, has)) || (i > 0 && (len(call) != 7 || !reflect.DeepEqual(call[:6], list))) {
+					t.Fatalf("tmux read %d %q, not the receipt's own session and socket", i, call)
 				}
 			}
-			if len(f.tmuxCalls) > 2 {
+			if len(f.tmuxCalls) > 3 {
 				t.Fatalf("%d tmux reads", len(f.tmuxCalls))
 			}
 		})
@@ -1295,5 +1310,38 @@ func TestRecordHostExitReportWritesOnlyTheReportTime(t *testing.T) {
 	before := other.receiptBytes(t)
 	if err := recordHostExitReport(hub, task, agent, run, accepted); err != nil || !bytes.Equal(before, other.receiptBytes(t)) {
 		t.Fatal("a receipt of another run was changed", err)
+	}
+}
+
+// wi_b69128b39a67cf54 review b2: the check reads the receipt's own socket.
+// Without -L, tmux reads the server TMUX names, so the child gets no TMUX and
+// a receipt with no socket is read on the default server. Nothing runs.
+func TestSocketTmuxReadsTheReceiptSocketNotTMUX(t *testing.T) {
+	t.Setenv("TMUX", "/private/tmp/tmux-501/caller-server,1,0")
+	t.Setenv("TT_HOST_EXIT_MARK", "kept")
+	for _, tc := range []struct {
+		socket string
+		args   []string
+	}{
+		{"", []string{"tmux", "has-session", "-t", "=tt-deployer-host-exit"}},
+		{"synthetic-host-exit", []string{"tmux", "-L", "synthetic-host-exit", "has-session", "-t", "=tt-deployer-host-exit"}},
+	} {
+		cmd := socketTmuxCommand(context.Background(), tc.socket, "has-session", "-t", "=tt-deployer-host-exit")
+		if !reflect.DeepEqual(cmd.Args, tc.args) {
+			t.Fatalf("socket %q: args %q, want %q", tc.socket, cmd.Args, tc.args)
+		}
+		if cmd.Env == nil {
+			t.Fatalf("socket %q: the child inherits the whole environment, TMUX included", tc.socket)
+		}
+		kept := false
+		for _, kv := range cmd.Env {
+			if strings.HasPrefix(kv, "TMUX=") {
+				t.Fatalf("socket %q: the child gets %s", tc.socket, kv)
+			}
+			kept = kept || kv == "TT_HOST_EXIT_MARK=kept"
+		}
+		if !kept {
+			t.Fatalf("socket %q: the child lost the rest of the environment", tc.socket)
+		}
 	}
 }

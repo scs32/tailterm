@@ -623,10 +623,10 @@ func nativeRuntimeDiscovery(ctx context.Context, b runtimeBinding, a api.Agent) 
 // hostExitCheck confirms on this host that a run whose wrapper never reported
 // its exit is dead and its pane idle (wi_b69128b39a67cf54). It reads only the
 // run's receipt, the process table and, for a receipt without pane fields,
-// one tmux list of the receipt's session. It never signals a process and
+// read-only tmux reads of the receipt's session. It never signals a process and
 // never types into, resizes or closes a pane. table reads the host's process
 // table; tmux runs one read-only tmux command on the named -L socket ("" is
-// the default server).
+// the default server, whatever TMUX names).
 type hostExitCheck struct {
 	table func(ctx context.Context) (map[int]discoveredProcess, error)
 	tmux  func(ctx context.Context, socket string, args ...string) ([]byte, error)
@@ -638,10 +638,25 @@ var deploymentExitCheck = hostExitCheck{table: processTable, tmux: socketTmux}
 // socketTmux runs tmux on the receipt's own socket, not this process's
 // TT_TMUX_SOCKET.
 func socketTmux(ctx context.Context, socket string, args ...string) ([]byte, error) {
+	return socketTmuxCommand(ctx, socket, args...).Output()
+}
+
+// socketTmuxCommand is the tmux command socketTmux runs. Without -L, tmux
+// reads the server TMUX names, so the child gets no TMUX: a receipt with no
+// socket is read on the default server, not on whichever server the caller's
+// own pane belongs to.
+func socketTmuxCommand(ctx context.Context, socket string, args ...string) *exec.Cmd {
 	if socket != "" {
 		args = append([]string{"-L", socket}, args...)
 	}
-	return exec.CommandContext(ctx, "tmux", args...).Output()
+	cmd := exec.CommandContext(ctx, "tmux", args...)
+	cmd.Env = make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "TMUX=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	return cmd
 }
 
 // hostExitRefusal is a named check that failed or could not be read.
@@ -729,19 +744,25 @@ func (h hostExitCheck) unrecordedPane(ctx context.Context, processes map[int]dis
 		fields[i] = `"#{q/e:` + f + `}"`
 	}
 	format := "[" + strings.Join(fields, ",") + "]"
+	// A session-level read tells a gone session from an unreadable one:
+	// list-panes -s names a missing session target only as a missing window.
+	if _, err := h.tmux(ctx, receipt.Socket, "has-session", "-t", "="+receipt.Session); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			stderr := string(exit.Stderr)
+			if strings.Contains(stderr, "can't find session") || strings.Contains(stderr, "no server running") || strings.Contains(stderr, "No such file or directory") {
+				return receipt, hostExitPaneGone, nil
+			}
+		}
+		return receipt, "", refuseExit("tmux session unreadable")
+	}
 	var rows [][]string
 	// tmux stops expanding a format after 100 ms and still exits 0, so a cut
-	// row is read once more, as localSessions does.
+	// row is read once more, as localSessions does. A session that ends after
+	// has-session makes list-panes fail, which refuses: setup can run again.
 	for read := 0; ; read++ {
 		raw, err := h.tmux(ctx, receipt.Socket, "list-panes", "-s", "-t", "="+receipt.Session, "-F", format)
 		if err != nil {
-			var exit *exec.ExitError
-			if errors.As(err, &exit) {
-				stderr := string(exit.Stderr)
-				if strings.Contains(stderr, "can't find session") || strings.Contains(stderr, "no server running") || strings.Contains(stderr, "No such file or directory") {
-					return receipt, hostExitPaneGone, nil
-				}
-			}
 			return receipt, "", refuseExit("tmux session unreadable")
 		}
 		rows = rows[:0]
