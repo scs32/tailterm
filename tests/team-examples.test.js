@@ -40,7 +40,7 @@ test("fresh planned delivery uses a Claude lead without reviewer polling", () =>
   const lead = team.members.find((member) => member.name === "lead");
   const reviewer = team.members.find((member) => member.name === "reviewer");
   assert.equal(lead.runtime, "claude");
-  assert.equal(lead.model, "claude-opus-5-5");
+  assert.equal(lead.model, "claude-opus-5-6");
   assert.doesNotMatch(reviewer.prompt, /inbox --unread --mark-read --wait|relay cannot wake/i);
   assert.match(reviewer.prompt, /relay can wake your idle Claude session/);
 });
@@ -299,25 +299,53 @@ test("Planned delivery marks verification-owned criteria pending for the reviewe
 
 // Owner trial wi_519d2df4f04c2e1c: only the Planned database handler moves to
 // Claude Sonnet 5.5; every other seat keeps its runtime, model and effort.
-// wi_ade4aa60c5d9b55e adds the feature plan reviewer on GPT-6 Astra (high).
-test("Planned delivery runs the database handler on Sonnet 5.5 and the plan reviewer on Astra", () => {
+// wi_ade4aa60c5d9b55e adds the feature plan reviewer; wi_5688dd291b5f6455 moves
+// it from GPT-6 Astra to Claude Opus 5.6 (high).
+test("Planned delivery runs the database handler on Sonnet 5.5 and the plan reviewer on Opus 5.6", () => {
   const planned = TEAM_EXAMPLES.find((example) => example.id === "planned");
   const seats = Object.fromEntries(
     planned.members.map((m) => [m.name, [m.runtime, m.model, m.reasoning]]),
   );
   assert.deepEqual(seats, {
-    lead: ["claude", "claude-opus-5-5", "medium"],
-    planner: ["claude", "claude-opus-5-5", "high"],
-    "plan-reviewer": ["codex", "gpt-6-astra", "high"],
-    builder: ["claude", "claude-opus-5-5", "high"],
+    lead: ["claude", "claude-opus-5-6", "medium"],
+    planner: ["claude", "claude-opus-5-6", "high"],
+    "plan-reviewer": ["claude", "claude-opus-5-6", "high"],
+    builder: ["claude", "claude-opus-5-6", "high"],
     database: ["claude", "claude-sonnet-5-5", "high"],
-    verifier: ["claude", "claude-opus-5-5", "high"],
-    reviewer: ["claude", "claude-opus-5-5", "high"],
+    verifier: ["claude", "claude-opus-5-6", "high"],
+    reviewer: ["claude", "claude-opus-5-6", "high"],
   });
   assert.doesNotMatch(JSON.stringify(planned), /different model family/i);
   const reviewer = planned.members.find((m) => m.name === "reviewer");
   assert.match(reviewer.prompt, /separate session with its own context that did not write the change/);
   assert.match(planned.summary, /independent reviewer in its own session/);
+});
+
+// Owner 2026-12-24 (wi_5688dd291b5f6455): OpenAI models are paused in shipped
+// templates for now, and every Opus 5.5 seat runs on Opus 5.6.
+test("no shipped template seat uses an OpenAI model or Opus 5.5", () => {
+  const seats = [
+    ...[...TEAM_EXAMPLES, ...QUEUE_TEAM_TEMPLATES].flatMap((t) =>
+      t.members.map((m) => [`${t.id}/${m.name}`, m]),
+    ),
+    ...Object.entries(PROJECT_ROLE_TEMPLATES),
+  ];
+  assert.ok(seats.length > 30);
+  for (const [id, seat] of seats) {
+    assert.doesNotMatch(seat.model || "", /gpt-|astra|claude-opus-5-5/, id);
+    assert.notEqual(seat.runtime, "codex", id);
+    assert.notEqual(seat.run, "codex", id);
+    assert.doesNotMatch(seat.prompt, /\bLuna\b|on another model|resumes your thread/, id);
+  }
+  const swarm = TEAM_EXAMPLES.find((example) => example.id === "swarm");
+  assert.deepEqual(
+    swarm.members.slice(1).map((m) => [m.name, m.runtime, m.run, m.model, m.reasoning]),
+    [1, 2, 3, 4].map((i) => ["worker" + i, "claude", "claude", "claude-opus-5-6", ""]),
+  );
+  assert.equal(
+    swarm.summary,
+    "One Claude Opus 5.6 orchestrator and four Claude Opus 5.6 workers sharing one broadcast conversation.",
+  );
 });
 
 // wi_82ed4c6924930bad / order #13844: verification runs alongside review,
@@ -407,7 +435,7 @@ test("queue-only small change reuses Planned seats and stays out of the gallery"
       name,
     );
   const lead = small.members[0];
-  assert.deepEqual([lead.runtime, lead.model, lead.reasoning], ["claude", "claude-opus-5-5", "high"]);
+  assert.deepEqual([lead.runtime, lead.model, lead.reasoning], ["claude", "claude-opus-5-6", "high"]);
   assert.match(lead.prompt, /Post with tt send/);
   assert.match(lead.prompt, /run tt ack SEQ before you start/);
   assert.match(lead.prompt, /inventory useful long-lived services/);

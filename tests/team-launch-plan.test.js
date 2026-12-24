@@ -99,21 +99,37 @@ test("CLI embedded planner and TailOS resolve identical complete member fields",
   assert.ok(ui.every((entry) => !entry.fields.name.startsWith("database-")));
 });
 
-// wi_ade4aa60c5d9b55e: a feature adds a plan reviewer on another model; the
-// planner stays on Claude Opus.
-test("a feature launch adds a GPT-6 Astra plan reviewer beside the Opus planner", () => {
+// wi_ade4aa60c5d9b55e: a feature adds a plan reviewer in its own session;
+// wi_5688dd291b5f6455 runs it on the planner's model, Claude Opus 5.6.
+test("a feature launch adds an Opus 5.6 plan reviewer beside the Opus planner", () => {
   const fields = Object.fromEntries(
     uiPlan(context).map(({ fields }) => [fields.name, fields]),
   );
   const reviewer = fields["plan-reviewer-22222222"];
   assert.deepEqual(
     [reviewer.runtime, reviewer.run, reviewer.model, reviewer.reasoning, reviewer.role],
-    ["codex", "codex", "gpt-6-astra", "high", "Plan review"],
+    ["claude", "claude", "claude-opus-5-6", "high", "Plan review"],
   );
   const planner = fields["planner-22222222"];
   assert.deepEqual(
     [planner.runtime, planner.model],
-    ["claude", "claude-opus-5-5"],
+    ["claude", "claude-opus-5-6"],
+  );
+});
+
+// wi_5688dd291b5f6455: the swarm workers ran on Codex before the owner paused
+// OpenAI models in shipped templates.
+test("a swarm launch starts four Opus 5.6 workers on Claude Code in TailOS and the embedded planner", () => {
+  const ui = uiPlan(context, "swarm");
+  const cli = cliPlan(context, "swarm");
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout).plan, ui);
+  const workers = ui
+    .map(({ fields }) => fields)
+    .filter(({ name }) => /^worker\d-/.test(name));
+  assert.deepEqual(
+    workers.map((w) => [w.runtime, w.run, w.model, w.reasoning]),
+    Array(4).fill(["claude", "claude", "claude-opus-5-6", ""]),
   );
 });
 

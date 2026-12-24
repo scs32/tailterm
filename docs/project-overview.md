@@ -444,7 +444,7 @@ it shows offline, not stuck. It counts toward the open-agent cap. See
 [owner helper](owner-helper.md).
 
 **Backlog steward.** One persistent `backlog_steward` agent per project holds the
-backlog as its context (Claude Opus 5.5, high). Owner requests and agents'
+backlog as its context (Claude Opus 5.6, high). Owner requests and agents'
 follow-ups reach it as `role:backlog_steward`. It researches each into a draft
 the database handler files with the owner's source message, refines held review
 follow-ups and Discord-filed items, and proposes batches, queue order, scopes and
@@ -480,8 +480,8 @@ releases the slot without closing the parent project.
 addressed recipient as the person responsible for acting. Delivery scope is saved
 per message; toggling the setting does not rewrite older messages. Instructions
 explicitly discourage duplicate work, acknowledgements of acknowledgements, and
-reply loops. The starter swarm uses a Claude Opus orchestrator with four GPT-6
-Luna workers; ten workers is not a mandatory default or evidence of better
+reply loops. The starter swarm uses a Claude Opus 5.6 orchestrator with four
+Claude Opus 5.6 workers; ten workers is not a mandatory default or evidence of better
 performance.
 
 ### Messages, wake-up, and lifecycle

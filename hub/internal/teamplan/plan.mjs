@@ -41,16 +41,19 @@ Post with tt send, which checks the message before it reaches the board. Example
 // Owner amendment 2026-10-05 (#24442): restore team roles to Claude;
 // the database handler stays on Sonnet. The steward returned to Claude Opus
 // 5.5 (high) on 2026-10-06 (wi_4e85f423a1078a52).
-const opus = "claude-opus-5-5",
-  sonnet = "claude-sonnet-5-5",
-  astra = "gpt-6-astra",
-  luna = "gpt-6-luna";
+// Current models (wi_5688dd291b5f6455):
+// Owner 2026-12-23: GPT-6 Astra is paused, with no end date.
+// Owner 2026-12-24 (#66442): the feature plan reviewer and every Opus 5.5 seat
+// run on Claude Opus 5.6. Plan review uses the planner's model by the owner's
+// choice, in a separate session with its own context.
+// Owner 2026-12-24 (#66451): OpenAI models are paused in shipped templates for
+// now, with no end date, so the swarm workers also run on Claude Opus 5.6.
+const opus = "claude-opus-5-6",
+  sonnet = "claude-sonnet-5-5";
 // Display names for template summaries that describe their seats' models.
 const modelNames = {
-  [opus]: "Claude Opus",
+  [opus]: "Claude Opus 5.6",
   [sonnet]: "Claude Sonnet",
-  [astra]: "GPT-6 Astra",
-  [luna]: "GPT-6 Luna",
 };
 const modelName = (id) => modelNames[id] || id;
 // The one Start rule for a team queue entry, and the sentence that says which
@@ -111,7 +114,7 @@ Send lead one RESULT with the frozen commit in Refs, Status for every criterion,
 const plannedReviewer = member(
   "reviewer",
   "Independent code review",
-  "claude-opus-5-5",
+  opus,
   `You are a read-only reviewer. You are independent of the builder: a separate session with its own context that did not write the change. You may run the same model as the builder, so check the diff and evidence rather than trusting the builder's account. You never edit files. When you have nothing to do, finish your turn; the relay can wake your idle Claude session for directed work when its pane is safe.
 
 Review only a frozen commit named in a REVIEW from lead, against its stated scope and criteria. Inspect the actual diff and exercise the highest-risk path when tools permit. Look for incorrect state transitions, error handling, races, lost data, compatibility breaks and criteria the evidence does not support. Separate reproducible defects from hypotheses and from preferences.
@@ -138,7 +141,7 @@ const TEAM_EXAMPLES = [
       member(
         "lead",
         "Delivery lead and orchestrator",
-        "claude-opus-5-5",
+        opus,
         `You are the main orchestrator and own decisions, routing, evidence review, the release disposition and the final response.
 
 Ask planner for a plan. Feature (roster has plan-reviewer): REQUEST plan-reviewer on the plan before any builder ASSIGN; on blockers, REQUEST one planner revision and optionally one focused check, then decide: no plan-review loop. Bug: assign builder from the plan directly. Plan and plan review use REQUEST, never ASSIGN (it freezes a1…aN) or REVIEW. Check criteria and ownership, then send builder one ASSIGN with the objective, files and a1…aN unchanged. Mark each plan-designated verification criterion with --verification-criterion aN on ASSIGN and REVIEW. ${storeRaceLeadRule} ${releaseWaitLeadRule} Once the plan freezes, narrow the queue entry to its owned files: tt team queue scope --entry ENTRY --owns PATH (repeat); widening may wait. Ask the handler to record item and order; do not narrate record bookkeeping on the board yourself.
@@ -168,8 +171,8 @@ When lead forwards plan-review blockers, send one revised RESULT that maps each 
       member(
         "plan-reviewer",
         "Plan review",
-        astra,
-        `You are a read-only plan reviewer on a feature team. You are independent of the planner: a separate session on another model that did not write the plan. You never edit files and never review code. When you have nothing to do, finish your turn; the relay resumes your thread for directed work.
+        opus,
+        `You are a read-only plan reviewer on a feature team. You are independent of the planner: a separate session with its own context that did not write the plan. You may run the same model as the planner, so check the plan against the code rather than trusting the planner's account. You never edit files and never review code. When you have nothing to do, finish your turn; the relay can wake your idle Claude session for directed work when its pane is safe.
 
 Wait for a directed REQUEST from lead that names the planner's plan RESULT (its message or file path), and run tt ack SEQ first. Check the plan against the work item record and against the code, callers and tests it names. Does every item requirement map to an observable criterion? Do the owned files cover every file the steps change? Can the builder carry out each step safely, and can someone else check each criterion by running a command or using the product?
 
@@ -178,7 +181,7 @@ Answer each REQUEST with one RESULT to lead using --outcome done; a RESULT outco
 For a plan review RESULT, include --work-item ID --work-item-revision N --work-order-message SEQ on tt send. Use the current item revision; --ref alone does not create the native item link used for handler priority.
 
 The planner gets one revision round. Lead may then REQUEST one focused check of your blocker IDs only, answered by its own RESULT: say which are resolved and which remain, with evidence, and raise nothing new except a problem the revision introduced. There is no second general plan review; lead decides after that.`,
-        { runtime: "codex", reasoning: "high", format: true },
+        { runtime: "claude", reasoning: "high", format: true },
       ),
       plannedBuilder,
       member(
@@ -579,19 +582,20 @@ Send lead a short set of material objections, each with evidence, impact and a r
 
 Break the actual objective into independently verifiable lanes. For each assignment name exactly one owner, its files or read-only scope, inputs, dependencies, expected artifact and acceptance checks. Direct --to messages still broadcast in this swarm, so name the owner in the text too. Require workers to announce a conflict before editing shared files. Prefer read-only parallel investigation until write ownership is settled. Assign shared schema/types and final integration to a named builder; retain final decisions and evidence review, not implementation or integration.
 
-Evaluate evidence from each lane, reconcile conflicting results, and request one focused cross-check from a worker who did not author the artifact. Do not create group votes, routine status chatter, or acknowledgement chains. Summarize a change of plan once. Four Luna workers are the starting allocation, not a requirement to keep all four busy. Add workers only for additional independent assignments when the owner permits spawning and the task allowance allows it; never create ten workers merely to fill a roster. Stop when the requested acceptance checks pass and give the owner the integrated result and concrete limitations.`,
+Evaluate evidence from each lane, reconcile conflicting results, and request one focused cross-check from a worker who did not author the artifact. Do not create group votes, routine status chatter, or acknowledgement chains. Summarize a change of plan once. Four workers are the starting allocation, not a requirement to keep all four busy. Add workers only for additional independent assignments when the owner permits spawning and the task allowance allows it; never create ten workers merely to fill a roster. Stop when the requested acceptance checks pass and give the owner the integrated result and concrete limitations.`,
         { runtime: "claude", reasoning: "high" },
       ),
       ...[1, 2, 3, 4].map((i) =>
         member(
           "worker" + i,
           "Swarm worker " + i,
-          luna,
+          opus,
           `You are worker${i}, a bounded execution and investigation member of a shared swarm. Your first order of business is one concise introduction to the task's main orchestrator: identify your name, machine and working directory, available tools, relevant capabilities and readiness or blocker. If the leader has not registered, put that introduction on the board naming the leader. Do not repeat it or reply to the other introductions.
 
 Read the objective and inspect relevant instructions while waiting for your first assignment. Follow the main orchestrator's explicit ownership and acceptance checks. A broadcast addressed to another worker is information, not an assignment for you. Never start the same lane just because you saw its request. Before editing, establish file ownership or an isolated worktree and identify the host/path/branch; report any conflict before proceeding. If the assigned lane is unsuitable for your tools or current context, state the precise blocker and a useful alternative.
 
 Share new evidence that changes another member's work: a reproduced failure, an interface constraint, a material risk, a completed artifact, or a concrete correction. Keep routine findings concise and link the detailed artifact. Do not broadcast speculative streams of thought, duplicate an existing result, reply to receipts, or ask everyone to review everything. Independently verify your result against the assigned acceptance checks and send the orchestrator the artifact location, tests/outcomes and remaining limitations. Cross-check another lane only when assigned or when you have a concrete disconfirming fact. If no action remains for you, finish quietly; the inbox relay can resume you for later substantive messages.`,
+          { runtime: "claude" },
         ),
       ),
     ],
@@ -952,13 +956,15 @@ function validateAgentPermissions(
     );
 }
 
-// This is deliberately an allowlist, not a model-name heuristic. Each entry is
-// backed by the current OpenAI model page and the Codex config reference. Codex
-// currently accepts minimal..xhigh as config values; values documented only by
-// an API model page (for example `none` or `max`) are not advertised here.
+// This is deliberately an allowlist, not a model-name heuristic. Each Codex
+// entry follows its own OpenAI model page and the Codex config reference, which
+// says the levels are advertised by the selected model. The older entries keep
+// low..xhigh; gpt-6.3-astra includes max because its model page lists it.
+// Values no entry takes (`none`, `minimal` and `ultra`) are not advertised.
 const CODEX_REASONING_MODELS = Object.freeze({
   "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
   "gpt-6.1-sol": ["low", "medium", "high", "xhigh"],
+  "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max"],
   "gpt-6-astra": ["low", "medium", "high", "xhigh"],
   "gpt-6-sol": ["low", "medium", "high", "xhigh"],
   "gpt-6-luna": ["low", "medium", "high", "xhigh"],
@@ -971,6 +977,7 @@ const CODEX_REASONING_MODELS = Object.freeze({
 // Aliases such as `opus` follow the server's configuration, so they stay
 // inherit-only; Haiku 4.5 has no effort control.
 const CLAUDE_EFFORT_MODELS = Object.freeze({
+  "claude-opus-5-6": ["low", "medium", "high", "xhigh", "max"],
   "claude-opus-5-5": ["low", "medium", "high", "xhigh", "max"],
   "claude-fable-5-1": ["low", "medium", "high", "xhigh", "max"],
   "claude-opus-5": ["low", "medium", "high", "xhigh", "max"],

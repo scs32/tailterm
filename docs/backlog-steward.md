@@ -13,7 +13,7 @@ session, the database handlers, the deployment agent and item teams.
 
 The steward is the `backlog_steward` role, one per project. Its template is
 `PROJECT_ROLE_TEMPLATES.backlog_steward` in `client/team-examples.js`: Claude
-Opus 5.5 (`claude-opus-5-5`, app `claude`) at `high` reasoning, because the work is research
+Opus 5.6 (`claude-opus-5-6`, app `claude`) at `high` reasoning, because the work is research
 and judgment. The exact prompt is in [Team examples](team-examples.md#project-roles).
 The CLI reads the template through the embedded plan bundle
 (`hub/internal/teamplan/plan.mjs`, action `project-role`).
@@ -26,7 +26,7 @@ tt steward setup --task tsk_ID --cwd /path/to/repo [--name backlog-steward] [--p
 ```
 
 `setup` runs `tt spawn --role backlog_steward --agent-id agt_… --run claude
---model claude-opus-5-5 --reasoning high --prompt <template>` with the project's
+--model claude-opus-5-6 --reasoning high --prompt <template>` with the project's
 current lifecycle generation. `tt spawn --role backlog_steward` also works
 directly. Both are owner commands and refuse inside an agent session. The hub
 admits a steward like the other persistent roles: a stable agent ID, no parent,

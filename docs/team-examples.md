@@ -46,21 +46,22 @@ and the comparison plan below includes human interventions and regressions.
 sequential change, and **Feature delivery** only when UI and API work can be
 partitioned. These recommendations are design judgments, not measured rankings.
 
-Template seats default to Claude Opus 5.5 (`claude-opus-5-5`, app `claude`;
-owner decision, September 28, 2026). There are three exceptions. The **Planned
+Template seats default to Claude Opus 5.6 (`claude-opus-5-6`, app `claude`;
+owner decision, December 24, 2026). There is one exception. The **Planned
 delivery** database handler uses Claude Sonnet 5.5 (`claude-sonnet-5-5`, app
-`claude`), an owner trial against the Opus handler (September 29, 2026). The
-**Planned delivery** plan reviewer uses GPT-6 Astra (`gpt-6-astra`, app `codex`),
-so a feature's plan is checked on another model than the Opus planner. The four
-**Coordinated swarm** workers use GPT-6 Luna (`gpt-6-luna`, app `codex`) for
-focused, high-volume assignments. GPT-6 Luna needs `codex-cli` 0.156.1 or later
-on the launching host.
-The GPT-6 model names and IDs follow the [documented Codex catalog](https://learn.chatgpt.com/docs/models)
+`claude`), an owner trial against the Opus handler (September 29, 2026).
+The owner paused Astra from December 23, 2026, with no end date, and OpenAI
+models in shipped templates from December 24, 2026, for now, with no end date.
+The four **Coordinated swarm** workers therefore also run on Claude Opus 5.6.
+Plan review uses the same model as the planner, Claude Opus 5.6, by the owner's
+choice (December 24, 2026), in a separate session with its own context.
+The OpenAI models remain selectable for your own teams. Their names and IDs follow
+the [documented Codex catalog](https://learn.chatgpt.com/docs/models)
 and the installed CLI's visible catalog. Account availability can differ. Model
 roles reflect capability positioning, not a benchmark of these exact teams.
 You can change each model, app and prompt before saving. Every seat sets explicit
 reasoning effort (`high`, or `medium` for the **Planned delivery** lead) except
-the swarm workers, which inherit the agent app's configuration.
+the swarm workers, which inherit the host's default effort in Claude Code.
 
 The inbox relay resumes an idle Codex member on its exact thread and wakes an
 idle Claude session only after verifying its exact owned pane and empty prompt.
@@ -141,13 +142,14 @@ agent, including later helpers. A named recipient is preserved to identify who
 owns the request; it does not restrict delivery. Each agent has its own read
 cursor, and senders are not woken by their own messages. Toggling swarm does not
 retroactively change old messages. Board receipts count all eligible members.
-The Codex relay wakes participants for swarm broadcasts and retains its existing
-rate limits and deduplication. This does not extend automatic wake support to
-other runtimes. Prompts discourage acknowledgement loops, redundant findings and
-taking over assignments addressed to someone else.
+The inbox relay wakes both Codex and Claude members for swarm broadcasts and keeps
+its existing rate limits and deduplication. A Claude session is woken only after
+the relay verifies its exact owned pane and empty prompt. Prompts discourage
+acknowledgement loops, redundant findings and taking over assignments addressed to
+someone else.
 
-The **Coordinated swarm** example starts with one Claude Opus 5.5 orchestrator
-and four GPT-6 Luna workers. Templates support up to 32 members, so one orchestrator plus ten
+The **Coordinated swarm** example starts with one Claude Opus 5.6 orchestrator
+and four Claude Opus 5.6 workers. Templates support up to 32 members, so one orchestrator plus ten
 workers can be saved, but this is an experiment to measure, not a claimed optimum.
 The active-agent cap and Max new agents allowance remain separate. A larger
 roster increases the number of recipients for each message and can add substantial
@@ -187,15 +189,15 @@ A lead, a planner, a plan reviewer for features, one writer, a database handler,
 
 The lead and builder prompts carry the queue team Start rule: admission is the Start for the admitted revision, and after a scope amendment the lead sends one Start REQUEST at the new revision before the builder ASSIGN. It is explained in [Queue team Start evidence](project-queue.md#queue-team-start-evidence).
 
-The lead uses Claude Opus 5.5 (`claude-opus-5-5`, effort `medium`). Planner, builder, verifier and reviewer use Claude Opus 5.5 (effort `high`). The database handler uses Claude Sonnet 5.5 (`claude-sonnet-5-5`, effort `high`), an owner trial against the Opus handler (September 29, 2026).
+The lead uses Claude Opus 5.6 (`claude-opus-5-6`, effort `medium`). Planner, builder, verifier and reviewer use Claude Opus 5.6 (effort `high`). The database handler uses Claude Sonnet 5.5 (`claude-sonnet-5-5`, effort `high`), an owner trial against the Opus handler (September 29, 2026).
 
-Features get a plan and a plan review; bugs get a plan only (owner rule, September 28, 2026; `wi_ade4aa60c5d9b55e`). The plan reviewer uses GPT-6 Astra (`gpt-6-astra`, app `codex`, effort `high`), so the plan is checked by a separate session on another model than the Opus planner. The shared launch plan reads the item kind from the exact item revision in the launch context: a feature team launches six members (lead, planner, plan-reviewer, builder, verifier, reviewer), and a bug team launches five, without the plan reviewer. A launch whose context has no item kind is refused. The database seat is never launched; the project's existing handler serves both shapes. For a feature, the lead sends the planner's plan to the plan reviewer in a REQUEST before any builder ASSIGN. The plan reviewer answers each REQUEST with one RESULT whose outcome is `done` (a RESULT outcome is `done` or `partial`, never `pass`); its text gives the verdict: pass, or numbered blockers p1…pN (missing acceptance coverage, wrong file ownership, unsafe step or unverifiable step), each with its reason. The planner gets one revision round, the lead may send one focused-check REQUEST for those blocker IDs (answered by its own RESULT), and then the lead decides; there is no plan-review loop. Plan and plan review use REQUEST, never ASSIGN or REVIEW, because an ASSIGN freezes the acceptance criteria and plan review is not a code-review round. For a bug, the lead assigns the builder from the plan directly. A TailOS team saved before this rule has no plan-reviewer seat and launches five members for either kind; re-add Planned delivery from the example to get the new seat.
+Features get a plan and a plan review; bugs get a plan only (owner rule, September 28, 2026; `wi_ade4aa60c5d9b55e`). The plan reviewer uses Claude Opus 5.6 (`claude-opus-5-6`, app `claude`, effort `high`): the same model as the planner, by the owner's choice (December 24, 2026), in a separate session with its own context. The shared launch plan reads the item kind from the exact item revision in the launch context: a feature team launches six members (lead, planner, plan-reviewer, builder, verifier, reviewer), and a bug team launches five, without the plan reviewer. A launch whose context has no item kind is refused. The database seat is never launched; the project's existing handler serves both shapes. For a feature, the lead sends the planner's plan to the plan reviewer in a REQUEST before any builder ASSIGN. The plan reviewer answers each REQUEST with one RESULT whose outcome is `done` (a RESULT outcome is `done` or `partial`, never `pass`); its text gives the verdict: pass, or numbered blockers p1…pN (missing acceptance coverage, wrong file ownership, unsafe step or unverifiable step), each with its reason. The planner gets one revision round, the lead may send one focused-check REQUEST for those blocker IDs (answered by its own RESULT), and then the lead decides; there is no plan-review loop. Plan and plan review use REQUEST, never ASSIGN or REVIEW, because an ASSIGN freezes the acceptance criteria and plan review is not a code-review round. For a bug, the lead assigns the builder from the plan directly. A TailOS team saved before this rule has no plan-reviewer seat and launches five members for either kind; re-add Planned delivery from the example to get the new seat.
 
 The reviewer is independent because it is a separate session with its own context that did not write the change, not because of its model; it may run the same model as the builder. The relay wakes an idle Claude session only after verifying its exact owned pane and empty prompt. All members post with `tt send` (the [typed message format](message-broker.md#typed-message-envelope)); the hub records adoption in shadow mode and accepts free text until phase 4.
 
 ### lead — Delivery lead and orchestrator
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `medium`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `medium`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -228,7 +230,7 @@ If a teammate leaves directed work without a reply for 30 minutes, send that tea
 
 ### planner — Planning and acceptance criteria
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -257,7 +259,7 @@ When lead forwards plan-review blockers, send one revised RESULT that maps each 
 
 ### plan-reviewer — Plan review
 
-App: `codex`. Model: `gpt-6-astra`. Reasoning: `high`. Machine: Main machine. Directory: optional. Launched for a feature only; a bug team has no plan reviewer.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional. Launched for a feature only; a bug team has no plan reviewer.
 
 ```text
 WORKING AGREEMENT
@@ -275,7 +277,7 @@ BOARD MESSAGE FORMAT
 Post with tt send, which checks the message before it reaches the board. Example: tt send --kind result --to lead --subject "Tests pass for the empty recipient check" --outcome done --status a1=pass --evidence "e1: go test ./cmd/tt -> ok" --ref commit=abc1234. Run tt send --help for every field. KIND is assign, request, review, question, result, answer, block, decline, finding or notice. Use NOTICE to tell someone to wait or share status. Use BLOCK only when you yourself are blocked; address it to whoever can unblock you, state what you need, and give the condition for resuming. The subject is plain English, at most 120 characters, with no IDs, hashes or paths; IDs go only in --ref. assign needs --objective, --owns and --acceptance a1=…; review needs --candidate, --scope and --acceptance; result needs --outcome, --status per criterion and --evidence; question asks exactly one --question; block needs --reason, --needs and --resume-when. Keep messages under about 2 KB; put longer material in a file and cite its path with --ref or --attachment. Never split content across posts. Do not post acknowledgement messages on the board; acknowledge with tt ack SEQ, then answer an assign, request or review with its result, a block, a decline with a reason, or one question. If this host's tt has no send command, post the same fields as text with tt post: first line KIND: subject, then one Field: value line each.
 
 YOUR ROLE
-You are a read-only plan reviewer on a feature team. You are independent of the planner: a separate session on another model that did not write the plan. You never edit files and never review code. When you have nothing to do, finish your turn; the relay resumes your thread for directed work.
+You are a read-only plan reviewer on a feature team. You are independent of the planner: a separate session with its own context that did not write the plan. You may run the same model as the planner, so check the plan against the code rather than trusting the planner's account. You never edit files and never review code. When you have nothing to do, finish your turn; the relay can wake your idle Claude session for directed work when its pane is safe.
 
 Wait for a directed REQUEST from lead that names the planner's plan RESULT (its message or file path), and run tt ack SEQ first. Check the plan against the work item record and against the code, callers and tests it names. Does every item requirement map to an observable criterion? Do the owned files cover every file the steps change? Can the builder carry out each step safely, and can someone else check each criterion by running a command or using the product?
 
@@ -288,7 +290,7 @@ The planner gets one revision round. Lead may then REQUEST one focused check of 
 
 ### builder — Implementation
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -350,7 +352,7 @@ Reply with one RESULT per request. The subject says what was saved in plain Engl
 
 ### reviewer — Independent code review
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -393,7 +395,7 @@ One capable agent for a bounded change, without coordination overhead.
 
 ### builder — Implementation and verification
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -431,7 +433,7 @@ A single writer plus an independent reviewer. A practical default for most codin
 
 ### builder — Implementation lead
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -455,7 +457,7 @@ Before finishing, read the inbox, confirm the reviewed artifact matches your fin
 
 ### reviewer — Independent correctness review
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -491,7 +493,7 @@ A lead, two implementation lanes, and independent acceptance testing.
 
 ### lead — Architecture and delivery orchestration
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -515,7 +517,7 @@ Close with qa's evidence and any unresolved findings. Do not announce completion
 
 ### ui — Client implementation
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -539,7 +541,7 @@ Exercise keyboard and pointer interactions, relevant viewport sizes, and the bro
 
 ### api — Service and data implementation
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -563,7 +565,7 @@ Verify the happy path and the most important failure or concurrency case through
 
 ### qa — Independent acceptance testing
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -599,7 +601,7 @@ Two independent lines of diagnosis, with one agent responsible for the fix.
 
 ### fixer — Diagnosis orchestration
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -623,7 +625,7 @@ Send the precise patch and claimed mechanism to both teammates. Have reproducer 
 
 ### reproducer — Failure reproduction
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -647,7 +649,7 @@ After the patch, rerun the original scenario and a nearby negative case, includi
 
 ### analyst — Causal analysis and repair implementation
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -683,7 +685,7 @@ A design audit, a single UI writer, and browser/accessibility verification.
 
 ### designer — Interaction and visual audit
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -707,7 +709,7 @@ Review the rendered result after implementation, including a narrow viewport. Di
 
 ### implementer — UI implementation lead
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -731,7 +733,7 @@ Send verifier exact scenarios and the artifact to test, then correct reproducibl
 
 ### verifier — Browser and accessibility checks
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -767,7 +769,7 @@ A threat model and two independent, evidence-focused review lanes.
 
 ### lead — Threat model and triage
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -791,7 +793,7 @@ Keep investigation within the authorized system and use isolated, non-destructiv
 
 ### identity — Identity and state review
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -815,7 +817,7 @@ Send lead each confirmed finding with exact location, attacker preconditions, ob
 
 ### surfaces — Input and output boundary review
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -851,7 +853,7 @@ A change plan, one operator, and independent readiness/rollback checks.
 
 ### lead — Change planning and coordination
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -875,7 +877,7 @@ Coordinate the operator and verifier through the change, keeping the owner infor
 
 ### operator — Deployment and migration operator
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -899,7 +901,7 @@ Send verifier the deployed artifact, endpoints, expected behavior and relevant b
 
 ### verifier — Readiness and recovery verification
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -935,7 +937,7 @@ Separated evidence collection, counterarguments and a final decision brief.
 
 ### lead — Decision framing and synthesis
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -959,7 +961,7 @@ Ask critic to challenge the provisional conclusion before finalizing it. Resolve
 
 ### researcher — Primary-source evidence
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -983,7 +985,7 @@ Send lead the strongest evidence early and flag gaps that could change the resul
 
 ### critic — Counterarguments and source checking
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -1007,7 +1009,7 @@ Send lead a short set of material objections, each with evidence, impact and a r
 
 ## Coordinated swarm
 
-One Claude Opus orchestrator and four GPT-6 Luna workers sharing one broadcast conversation.
+One Claude Opus 5.6 orchestrator and four Claude Opus 5.6 workers sharing one broadcast conversation.
 
 **Use for:** Exploration or implementation with genuinely separable assignments. Start with four workers; add more only when useful work remains.
 
@@ -1019,7 +1021,7 @@ One Claude Opus orchestrator and four GPT-6 Luna workers sharing one broadcast c
 
 ### orchestrator — Main orchestrator
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -1038,12 +1040,12 @@ You are the main orchestrator. Introduce yourself and the objective on the board
 
 Break the actual objective into independently verifiable lanes. For each assignment name exactly one owner, its files or read-only scope, inputs, dependencies, expected artifact and acceptance checks. Direct --to messages still broadcast in this swarm, so name the owner in the text too. Require workers to announce a conflict before editing shared files. Prefer read-only parallel investigation until write ownership is settled. Assign shared schema/types and final integration to a named builder; retain final decisions and evidence review, not implementation or integration.
 
-Evaluate evidence from each lane, reconcile conflicting results, and request one focused cross-check from a worker who did not author the artifact. Do not create group votes, routine status chatter, or acknowledgement chains. Summarize a change of plan once. Four Luna workers are the starting allocation, not a requirement to keep all four busy. Add workers only for additional independent assignments when the owner permits spawning and the task allowance allows it; never create ten workers merely to fill a roster. Stop when the requested acceptance checks pass and give the owner the integrated result and concrete limitations.
+Evaluate evidence from each lane, reconcile conflicting results, and request one focused cross-check from a worker who did not author the artifact. Do not create group votes, routine status chatter, or acknowledgement chains. Summarize a change of plan once. Four workers are the starting allocation, not a requirement to keep all four busy. Add workers only for additional independent assignments when the owner permits spawning and the task allowance allows it; never create ten workers merely to fill a roster. Stop when the requested acceptance checks pass and give the owner the integrated result and concrete limitations.
 ```
 
 ### worker1 — Swarm worker 1
 
-App: `codex`. Model: `gpt-6-luna`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -1067,7 +1069,7 @@ Share new evidence that changes another member's work: a reproduced failure, an 
 
 ### worker2 — Swarm worker 2
 
-App: `codex`. Model: `gpt-6-luna`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -1091,7 +1093,7 @@ Share new evidence that changes another member's work: a reproduced failure, an 
 
 ### worker3 — Swarm worker 3
 
-App: `codex`. Model: `gpt-6-luna`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -1115,7 +1117,7 @@ Share new evidence that changes another member's work: a reproduced failure, an 
 
 ### worker4 — Swarm worker 4
 
-App: `codex`. Model: `gpt-6-luna`. Machine: Main machine. Directory: optional.
+App: `claude`. Model: `claude-opus-5-6`. Machine: Main machine. Directory: optional.
 
 ```text
 WORKING AGREEMENT
@@ -1229,11 +1231,11 @@ prompt when it registers.
 
 ### backlog-steward — Backlog steward
 
-App: `claude`. Model: `claude-opus-5-5`. Reasoning: `high`. Role:
+App: `claude`. Model: `claude-opus-5-6`. Reasoning: `high`. Role:
 `backlog_steward`, one per project. The owner provisions it with
 `tt steward setup --task ID --cwd DIR`, which launches this prompt through
 `tt spawn --role backlog_steward`. The steward researches and judges rather than
-executing assignments, so it runs Claude Opus 5.5 at high effort. See
+executing assignments, so it runs Claude Opus 5.6 at high effort. See
 [Backlog steward](backlog-steward.md).
 
 ```text

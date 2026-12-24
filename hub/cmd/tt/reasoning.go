@@ -14,6 +14,7 @@ var effortFlag = regexp.MustCompile(`(^|\s)--effort(=|\s|$)`)
 var codexReasoningModels = map[string]map[string]bool{
 	"gpt-5.3-codex": {"low": true, "medium": true, "high": true, "xhigh": true},
 	"gpt-6.1-sol":   {"low": true, "medium": true, "high": true, "xhigh": true},
+	"gpt-6.3-astra": {"low": true, "medium": true, "high": true, "xhigh": true, "max": true},
 	"gpt-6-astra":   {"low": true, "medium": true, "high": true, "xhigh": true},
 	"gpt-6-sol":     {"low": true, "medium": true, "high": true, "xhigh": true},
 	"gpt-6-luna":    {"low": true, "medium": true, "high": true, "xhigh": true},
@@ -25,6 +26,7 @@ var codexReasoningModels = map[string]map[string]bool{
 // Claude Code --effort levels per exact model ID. Aliases (opus, sonnet)
 // follow the server's configuration and stay inherit-only.
 var claudeEffortModels = map[string]map[string]bool{
+	"claude-opus-5-6":   {"low": true, "medium": true, "high": true, "xhigh": true, "max": true},
 	"claude-opus-5-5":   {"low": true, "medium": true, "high": true, "xhigh": true, "max": true},
 	"claude-fable-5-1":  {"low": true, "medium": true, "high": true, "xhigh": true, "max": true},
 	"claude-opus-5":     {"low": true, "medium": true, "high": true, "xhigh": true, "max": true},

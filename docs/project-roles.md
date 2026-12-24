@@ -40,8 +40,9 @@ roles (September 29), and the backlog steward (`wi_5b4b94dbc9a11e8b`, order
   enqueues. It does not accept items or change records. See
   [Project deployment](project-deployment.md).
 - **Item team.** A lead, a planner, a builder, a reviewer and a verifier (the
-  Planned delivery template), plus a plan reviewer on another model for a
-  feature. A bug team has no plan reviewer. Each session serves exactly one item; a new item
+  Planned delivery template), plus, for a feature, a plan reviewer in a
+  separate session with its own context, on the planner's model by the owner's
+  choice. A bug team has no plan reviewer. Each session serves exactly one item; a new item
   gets fresh identities. See [Team examples](team-examples.md).
 
 ## Closing a team while its item stays open

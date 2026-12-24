@@ -145,8 +145,8 @@ func TestTeamLaunchDryRunPrintsFullPlanAndChangesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Planned delivery (feature: plan review) for ", "lead-", "planner-", "builder-", "reviewer-", "claude-opus-5-5", "reasoning=high", "promptBytes=",
-		"plan-reviewer-" + f.item.ID[len(f.item.ID)-8:] + " runtime=codex model=gpt-6-astra reasoning=high "} {
+	for _, want := range []string{"Planned delivery (feature: plan review) for ", "lead-", "planner-", "builder-", "reviewer-", "claude-opus-5-6", "reasoning=high", "promptBytes=",
+		"plan-reviewer-" + f.item.ID[len(f.item.ID)-8:] + " runtime=claude model=claude-opus-5-6 reasoning=high "} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("dry plan lacks %q: %s", want, out)
 		}
@@ -320,7 +320,7 @@ func TestTeamLaunchStartsFeatureMembersWithPlanReviewerOnPrivateTmux(t *testing.
 	reviewer := "plan-reviewer-" + f.item.ID[len(f.item.ID)-8:]
 	for _, a := range agents {
 		if a.Name == reviewer {
-			if a.Runtime != "codex" {
+			if a.Runtime != "claude" {
 				t.Fatalf("plan reviewer runtime %q", a.Runtime)
 			}
 			return

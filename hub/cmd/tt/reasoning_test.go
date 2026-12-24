@@ -35,6 +35,27 @@ func TestReasoningLaunchArguments(t *testing.T) {
 	if _, err := reasoningCommand("claude", "claude", "claude-sonnet-5-5", "ultra", "claude"); err == nil || !strings.Contains(err.Error(), "unsupported claude") {
 		t.Fatal("accepted claude-sonnet-5-5 ultra", err)
 	}
+	// wi_5688dd291b5f6455: both new IDs take max, as their provider pages list.
+	astra, err := reasoningCommand("printf '%s\\n'", "codex", "gpt-6.3-astra", "max", "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("/bin/sh", "-c", astra+" briefing").Output(); err != nil || string(out) != "-c\nmodel_reasoning_effort=\"max\"\nbriefing\n" {
+		t.Fatalf("gpt-6.3-astra argv = %q, err = %v", out, err)
+	}
+	if _, err := reasoningCommand("codex", "codex", "gpt-6.3-astra", "minimal", "codex"); err == nil || !strings.Contains(err.Error(), "unsupported codex") {
+		t.Fatal("accepted gpt-6.3-astra minimal", err)
+	}
+	opus, err := reasoningCommand("printf '%s\\n'", "claude", "claude-opus-5-6", "max", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("/bin/sh", "-c", opus+" briefing").Output(); err != nil || string(out) != "--effort\nmax\nbriefing\n" {
+		t.Fatalf("claude-opus-5-6 argv = %q, err = %v", out, err)
+	}
+	if _, err := reasoningCommand("claude", "claude", "claude-opus-5-6", "ultra", "claude"); err == nil || !strings.Contains(err.Error(), "unsupported claude") {
+		t.Fatal("accepted claude-opus-5-6 ultra", err)
+	}
 	if _, err := reasoningCommand("claude --effort high", "claude", "claude-opus-5-5", "low", "claude"); err == nil || !strings.Contains(err.Error(), "remove --effort") {
 		t.Fatal("accepted conflicting claude effort", err)
 	}

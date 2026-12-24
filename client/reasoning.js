@@ -1,12 +1,14 @@
 export const REASONING_INHERIT = "";
 
-// This is deliberately an allowlist, not a model-name heuristic. Each entry is
-// backed by the current OpenAI model page and the Codex config reference. Codex
-// currently accepts minimal..xhigh as config values; values documented only by
-// an API model page (for example `none` or `max`) are not advertised here.
+// This is deliberately an allowlist, not a model-name heuristic. Each Codex
+// entry follows its own OpenAI model page and the Codex config reference, which
+// says the levels are advertised by the selected model. The older entries keep
+// low..xhigh; gpt-6.3-astra includes max because its model page lists it.
+// Values no entry takes (`none`, `minimal` and `ultra`) are not advertised.
 export const CODEX_REASONING_MODELS = Object.freeze({
   "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
   "gpt-6.1-sol": ["low", "medium", "high", "xhigh"],
+  "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max"],
   "gpt-6-astra": ["low", "medium", "high", "xhigh"],
   "gpt-6-sol": ["low", "medium", "high", "xhigh"],
   "gpt-6-luna": ["low", "medium", "high", "xhigh"],
@@ -19,6 +21,7 @@ export const CODEX_REASONING_MODELS = Object.freeze({
 // Aliases such as `opus` follow the server's configuration, so they stay
 // inherit-only; Haiku 4.5 has no effort control.
 export const CLAUDE_EFFORT_MODELS = Object.freeze({
+  "claude-opus-5-6": ["low", "medium", "high", "xhigh", "max"],
   "claude-opus-5-5": ["low", "medium", "high", "xhigh", "max"],
   "claude-fable-5-1": ["low", "medium", "high", "xhigh", "max"],
   "claude-opus-5": ["low", "medium", "high", "xhigh", "max"],
