@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -4844,10 +4845,47 @@ func TestRelayVisitsOtherBindingsWhileOneHubCallBlocks(t *testing.T) {
 	}
 }
 
+// relayVisitGoroutines counts the visit pool goroutines still alive that the
+// calling goroutine started, from Go's "created by F in goroutine N" lines;
+// the relay loop calls it from its pause, so another run's goroutines never
+// count. Each runs one visit and clears its binding's busy mark before it
+// exits, so a binding whose visit goroutine is gone can be visited again;
+// the fixture's ended count rises before that mark clears.
+func relayVisitGoroutines() int {
+	self := make([]byte, 64)
+	self = self[:runtime.Stack(self, false)]
+	id, _, _ := strings.Cut(strings.TrimPrefix(string(self), "goroutine "), " ")
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	alive := 0
+	for _, line := range strings.Split(string(buf), "\n") {
+		created, ok := strings.CutPrefix(line, "created by ")
+		if !ok {
+			continue
+		}
+		creator, parent, _ := strings.Cut(created, " in goroutine ")
+		if strings.HasSuffix(creator, ".(*relayVisitPass).start") && parent == id {
+			alive++
+		}
+	}
+	return alive
+}
+
 // A visit detached past relayVisitWait holds the loop's session cleanup.
 // After relayCleanupSkipBound skipped passes in a row the loop starts no new
 // visit; cleanup runs once the visit ends, never beside a visit, and logs one
-// line for the whole run of skips (wi_1328c6bd412ea61d).
+// line for the whole run of skips (wi_1328c6bd412ea61d). The other visits
+// take 200 ms, past relayVisitWait too, and each pass before the release
+// waits until the pool has freed their bindings, so the test no longer
+// depends on how fast a healthy visit ends on a loaded host
+// (wi_8367c013bbdab5aa).
 func TestRelayCleanupSkipBoundHoldsVisitsForDetachedVisit(t *testing.T) {
 	var f *relayVisitFixture
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -4859,6 +4897,7 @@ func TestRelayCleanupSkipBoundHoldsVisitsForDetachedVisit(t *testing.T) {
 	var startedAfter []int  // visits started in all, after each pass
 	var cleanupPasses []int // the pass each cleanup ran in
 	var cleanupBesideVisit bool
+	var healthyFree func() bool
 	deadline := time.Now().Add(15 * time.Second)
 	oldCleanup := relayLoopCleanup
 	t.Cleanup(func() { relayLoopCleanup = oldCleanup })
@@ -4901,7 +4940,39 @@ func TestRelayCleanupSkipBoundHoldsVisitsForDetachedVisit(t *testing.T) {
 		case releasedAfter > 0:
 			time.Sleep(5 * time.Millisecond)
 		}
+		// Until the release, the next pass starts only once the other
+		// bindings can be visited again: from the bound on, only the hold
+		// keeps their visits from starting.
+		if releasedAfter == 0 {
+			return healthyFree()
+		}
 		return true
+	}
+	// healthyFree waits until no healthy visit runs and no pool goroutine is
+	// alive beyond the blocked visit's own, so both healthy bindings are free.
+	healthyFree = func() bool {
+		blocked := f.bindings[0].Agent
+		limit := time.Now().Add(10 * time.Second)
+		for {
+			f.mu.Lock()
+			blockedRunning := f.running[blocked]
+			healthyRunning := f.concurrent - blockedRunning
+			started, ended := maps.Clone(f.started), maps.Clone(f.ended)
+			f.mu.Unlock()
+			alive := relayVisitGoroutines()
+			if alive < blockedRunning {
+				t.Errorf("pass %d: %d visit pool goroutines alive with %d blocked visits running; the wait cannot see the pool's visits", passes, alive, blockedRunning)
+				return false
+			}
+			if healthyRunning == 0 && alive == blockedRunning {
+				return true
+			}
+			if time.Now().After(limit) {
+				t.Errorf("pass %d: the healthy bindings were still busy after 10s: %d healthy visits running, %d visit pool goroutines alive for %d blocked visits, started %v, ended %v", passes, healthyRunning, alive, blockedRunning, started, ended)
+				return false
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 	}
 	f = newRelayVisitFixture(t, 3, 2, 50*time.Millisecond, pause)
 	t.Cleanup(unblock)
@@ -4917,6 +4988,14 @@ func TestRelayCleanupSkipBoundHoldsVisitsForDetachedVisit(t *testing.T) {
 		}
 	}
 	f.onAgentRead.Store(&hook)
+	// Every healthy visit outlasts relayVisitWait and is detached, as on a
+	// loaded host; a pass that came too soon would find both bindings busy.
+	slow := func(agent string) {
+		if agent != blockedAgent {
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	f.onVisit.Store(&slow)
 	stderr, err := captureRelayOutput(t, true, func() error { return cmdRelay(nil) })
 	if err != nil {
 		t.Fatal(err)
