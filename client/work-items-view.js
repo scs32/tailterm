@@ -169,8 +169,9 @@ export function createWorkItemsView({
     windowFrame = 0,
     pendingScrollTop = null,
     rowGap = null,
-    // The scroller width the row heights were measured at, and the first
-    // visible row as last seen at that width.
+    pendingAnchor = null,
+    // The scroller width the row heights were measured at, and the first row
+    // on screen as last seen at that width.
     rowWidth = 0,
     windowAnchor = null,
     windowSize = null,
@@ -640,10 +641,17 @@ export function createWorkItemsView({
     const frame = itemScroll.beforeRender(key);
     if (!frame) return;
     if (!presentation.beforeRender(scope || "all")) return;
+    pendingAnchor = frameAnchor(frame);
     updateSearchResults();
     presentation.afterRender(scope || "all");
     itemScroll.afterRender(frame);
+    noteWindowAnchor();
   }
+  // The row a repaint restores to its place, for the window to render around.
+  const frameAnchor = ({ scroll }) =>
+    scroll?.anchorID
+      ? { id: scroll.anchorID, top: scroll.anchorOffset || 0 }
+      : null;
   function render() {
     // A render, or the hold that defers it, carries any released repaint.
     heldRender = false;
@@ -708,8 +716,10 @@ export function createWorkItemsView({
     // The new list's window is computed for the scroll position the frame
     // restores, so the anchored row is rendered.
     pendingScrollTop = itemScrollFrame.scroll?.scrollTop ?? null;
+    pendingAnchor = frameAnchor(itemScrollFrame);
     updateSearchResults();
     itemScroll.afterRender(itemScrollFrame);
+    noteWindowAnchor();
   }
   const rowMarkup = (item) =>
     `<article class="work-item" data-work-item="${esc(item.id)}"><div class="work-item-copy"><button class="work-item-title" data-item-edit="${esc(item.id)}">${esc(item.title)}</button><span class="fine">${esc(project(item.taskId)?.name || item.taskId)} · ${esc(statuses[item.status])} · ${esc(priorities[item.priority])}${item.lastDispatch ? ` · Sent to ${esc(project(item.lastDispatch.targetTaskId)?.name || item.lastDispatch.targetTaskId)}` : ""}</span></div><div class="work-item-actions">${kind === "feature" ? `<button data-item-narrative="${esc(item.id)}">History &amp; report</button>` : ""}<button data-item-history="${esc(item.id)}">History · ${item.revision}</button><button data-item-message="${esc(item.id)}" ${project(item.taskId)?.status !== "open" || !["open", "blocked", "in_progress"].includes(item.status) ? "disabled" : ""}>Message</button><button data-item-send="${esc(item.id)}" ${project(item.taskId)?.status === "closed" ? "disabled" : ""}>Send to project</button></div></article>`;
@@ -771,6 +781,8 @@ export function createWorkItemsView({
   // statusOnly updates the count and status but keeps the rows on screen,
   // unless the list is empty and its empty text may need to change.
   function updateSearchResults(resetScroll = false, statusOnly = false) {
+    const anchor = resetScroll ? null : pendingAnchor;
+    pendingAnchor = null;
     const list = visible ? root?.querySelector(".work-items-list") : null;
     // Hidden, the root holds another view.
     if (!list) {
@@ -810,17 +822,13 @@ export function createWorkItemsView({
       pendingScrollTop = null;
       return;
     }
-    if (resetScroll) {
-      pendingScrollTop = 0;
-      windowAnchor = null;
-    }
+    if (resetScroll) pendingScrollTop = 0;
     if (filtered.length > WINDOW_MIN_ROWS) {
       windowed = filtered;
-      renderWindow(list);
+      renderWindow(list, anchor);
     } else {
       windowed = null;
       windowRange = null;
-      windowAnchor = null;
       pendingScrollTop = null;
       list.innerHTML = filtered.length
         ? filtered.map(rowMarkup).join("")
@@ -828,6 +836,7 @@ export function createWorkItemsView({
     }
     bindRows();
     if (resetScroll) root.querySelector(".work-items-main").scrollTop = 0;
+    noteWindowAnchor();
   }
   // Renders the rows of the windowed list near the viewport, between spacers
   // that keep the full list's height: the list scrolls, searches and anchors
@@ -896,7 +905,6 @@ export function createWorkItemsView({
     if (main && !windowListened.has(main)) {
       windowListened.add(main);
       main.addEventListener("scroll", onWindowScroll, { passive: true });
-      windowAnchor = null;
       windowSize?.disconnect();
       if (typeof ResizeObserver === "function") {
         windowSize = new ResizeObserver(checkWindow);
@@ -915,6 +923,25 @@ export function createWorkItemsView({
       checkWindow();
     });
   }
+  // Remembers the first row on screen and its place, for the next redraw.
+  // None is on screen after a jump past the rendered rows.
+  function noteWindowAnchor() {
+    windowAnchor = null;
+    const main = windowed && root.querySelector(".work-items-main");
+    if (!main) return;
+    const bounds = main.getBoundingClientRect();
+    for (const row of main.querySelectorAll("[data-work-item]")) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom <= bounds.top) continue;
+      if (rect.top < bounds.bottom)
+        windowAnchor = {
+          id: row.dataset.workItem,
+          top: rect.top - bounds.top,
+          height: rect.height,
+        };
+      return;
+    }
+  }
   // Moves the window when the viewport nears its edge, at most once a frame,
   // or when the scroller's width changed. The first visible row keeps its
   // place on screen, and a focused row control keeps focus while its row is
@@ -924,22 +951,11 @@ export function createWorkItemsView({
     const main = root.querySelector(".work-items-main"),
       list = root.querySelector(".work-items-list");
     if (!main?.clientWidth || !list) return;
-    const bounds = main.getBoundingClientRect();
     // After a width change the rows have already moved, so the row last seen
     // first at the old width is the one to keep.
     const resized = main.clientWidth !== rowWidth;
     if (!resized) {
-      const first = [...list.querySelectorAll("[data-work-item]")].find(
-          (row) => row.getBoundingClientRect().bottom > bounds.top,
-        ),
-        rect = first?.getBoundingClientRect();
-      windowAnchor = first
-        ? {
-            id: first.dataset.workItem,
-            top: rect.top - bounds.top,
-            height: rect.height,
-          }
-        : null;
+      noteWindowAnchor();
       const viewTop = main.scrollTop - windowRange.listTop,
         viewBottom = viewTop + main.clientHeight,
         margin = WINDOW_OVERSCAN_PX / 2;
@@ -956,7 +972,7 @@ export function createWorkItemsView({
       control = [...(focused?.attributes || [])].find((attribute) =>
         attribute.name.startsWith("data-item-"),
       )?.name;
-    renderWindow(list, resized ? windowAnchor : null);
+    renderWindow(list, windowAnchor);
     bindRows();
     if (focusedID && control)
       list
@@ -969,12 +985,16 @@ export function createWorkItemsView({
       list
         .querySelector(`[data-work-item="${CSS.escape(windowAnchor.id)}"]`)
         ?.getBoundingClientRect();
-    if (!rect) return;
-    // A row cut by the top edge stays cut at the same part of its height.
-    const { top, height } = windowAnchor,
-      delta =
-        rect.top - bounds.top - (top < 0 ? (top * rect.height) / height : top);
-    if (Math.abs(delta) > 0.5) main.scrollTop += delta;
+    if (rect) {
+      // A row cut by the top edge stays cut at the same part of its height.
+      const { top, height } = windowAnchor,
+        delta =
+          rect.top -
+          main.getBoundingClientRect().top -
+          (top < 0 ? (top * rect.height) / height : top);
+      if (Math.abs(delta) > 0.5) main.scrollTop += delta;
+    }
+    noteWindowAnchor();
   }
   async function enrichSearchHistory() {
     if (searchLoading) return;
