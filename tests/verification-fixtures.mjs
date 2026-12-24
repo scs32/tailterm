@@ -27,6 +27,7 @@ import {
   acquireHostLock,
   readHostState as rawReadHostState,
   holdersOf,
+  EXEC_HOLDER_ENV,
 } from "../scripts/verify-matrix-host-lock.mjs";
 // Every run in this file, in process or through the CLI, takes its host lock
 // in a private directory and never the host's own lock file.
@@ -35,9 +36,23 @@ process.env.TAILTERM_MATRIX_HOST_LOCK = join(hostLockDirectory, "host.json");
 process.env.TAILTERM_MATRIX_MAX_HOLDERS = "1";
 // CLI runs in this file stay one process, the run itself, unless a test starts
 // the detached launcher on purpose (launcherCLI). No run inherits an agent
-// identity, so none reports a withdrawal unless its test supplies one.
+// identity, so none reports a withdrawal unless its test supplies one. Nor
+// does any inherit the lease of a host-lock exec that runs the tests
+// (EXEC_HOLDER_ENV), which would turn off its host schedule gate
+// (wi_91389aee4eaf8328), or the host's own cap, fairness and memory settings.
 process.env.TAILTERM_MATRIX_FOREGROUND = "1";
-for (const key of ["TAILTERM_MATRIX_RUN_CHILD", "TAILTERM_MATRIX_RELEASE", "TAILTERM_AGENT", "TAILTERM_AGENT_NAME", "TAILTERM_TASK"])
+for (const key of [
+  "TAILTERM_MATRIX_RUN_CHILD",
+  "TAILTERM_MATRIX_RELEASE",
+  EXEC_HOLDER_ENV,
+  "TAILTERM_MATRIX_HOLDER_CAP_MINUTES",
+  "TAILTERM_MATRIX_EXCLUSIVE_CAP_MINUTES",
+  "TAILTERM_MATRIX_OVERTAKE_LIMIT",
+  "TAILTERM_MATRIX_MEMORY_PRESSURE_MAX",
+  "TAILTERM_AGENT",
+  "TAILTERM_AGENT_NAME",
+  "TAILTERM_TASK",
+])
   delete process.env[key];
 export const readHostState = (...args) => {
   const state = rawReadHostState(...args);

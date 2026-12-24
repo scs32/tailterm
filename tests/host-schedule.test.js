@@ -234,6 +234,44 @@ test("host-lock exec starts on a failed lookup, and makes no lookup without a pr
   assert.equal(tt.scheduleCalls().length, 1, "a run with no project or a release run looked the schedule up");
 });
 
+// wi_91389aee4eaf8328: npm test run inside a host-lock exec gives every test
+// process the exec's lease (EXEC_HOLDER_ENV), which turns the gate off. A test
+// process that loads the fixtures there must still consult the schedule.
+test("a test process started inside a host-lock exec drops its lease and still consults the schedule", async (t) => {
+  const tt = standIn(t, active({ grants: [{ itemId: "wi_inherit" }] }));
+  const dir = tempDir(t, "host-schedule-inherit-"),
+    marker = join(dir, "ran");
+  const script = `
+const { spawnSync } = await import("node:child_process");
+await import(${JSON.stringify(new URL("./verification-fixtures.mjs", import.meta.url).href)});
+if (process.env[${JSON.stringify(EXEC_HOLDER_ENV)}] !== undefined) {
+  console.log("the fixtures kept the exec lease");
+  process.exit(3);
+}
+const run = spawnSync(process.execPath, [${JSON.stringify(lockScript)}, "exec", "--item", "wi_inherit", "--timeout-minutes", "1",
+  "--record", ${JSON.stringify(join(dir, "record"))}, "--", process.execPath, "-e",
+  ${JSON.stringify(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran")`)}],
+  { env: { ...process.env, ...${JSON.stringify(tt.env)} }, encoding: "utf8", timeout: 30000 });
+process.stdout.write(run.stdout + run.stderr);
+process.exit(run.status ?? 1);
+`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: { ...process.env, [EXEC_HOLDER_ENV]: "lease-from-an-outer-exec" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let text = "";
+  child.stdout.on("data", (data) => (text += data));
+  child.stderr.on("data", (data) => (text += data));
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  const [code] = await once(child, "close");
+  assert.equal(code, 0, text);
+  assert(existsSync(marker), "the exec ran its command; saw " + text);
+  assert.deepEqual(tt.scheduleCalls(), [["team", "queue", "schedule", "--json", "--task", "tsk_fixture"]], "the run consulted the stand-in schedule; saw " + text);
+  assert(!text.includes("waiting for a host turn"), text);
+});
+
 test("verify-matrix run waits under an active schedule and runs once it is cleared", async (t) => {
   const tt = standIn(t, active());
   const { f, planFile } = plannedFixture(t, "console.log('ran');");
