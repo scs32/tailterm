@@ -1434,7 +1434,7 @@ var toolDenyFilters = map[string]bool{
 const (
 	toolDenyPsValued     = "CGOUgoptu"
 	toolDenyPsBSDValued  = "GOUopt"
-	toolDenyPsAll        = "ACNaex"
+	toolDenyPsAll        = "ACNadex"
 	toolDenyPsNarrow     = "gptuU"
 	toolDenyPsBSDNarrow  = "ptU"
 	toolDenyPsUnreadable = "$`" // an option letter or long name that is one is not read
@@ -1448,7 +1448,8 @@ const (
 // the caller (-u or -U with a value self.wide does not call wide). So a
 // listing with no selection, plain ps or ps -o pid=, is wide. These make it
 // wide beside any narrow one: -A, -e or -x, which select every process or
-// every process of the caller, -a, -C, a -u or -U value that is the
+// every process of the caller, -d, every process but session leaders, -a,
+// -C, a -u or -U value that is the
 // caller's, and -N or --deselect, which invert the selection; ps -A -p 1
 // lists every process. Options are read by letter, inside a group such as
 // -ef, -eo or -ax too, and a word with no dash that is not a PID word is a

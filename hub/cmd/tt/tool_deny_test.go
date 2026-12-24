@@ -2368,6 +2368,8 @@ func TestToolDenyPsWide(t *testing.T) {
 		{"-C", "node"}, {"-C", "node", "-p", "123"},
 		// A selection that is none of the narrow ones, or an inverted one.
 		{"-G", "staff"}, {"--sort", "pid"}, {"-N", "-p", "123"}, {"--deselect", "-p", "123"},
+		// -d selects every process but session leaders, beside -p too.
+		{"-d"}, {"-d", "-p", "1"}, {"-p", "1", "-d"}, {"-do", "pid=", "-p", "1"},
 		// A readable wide option beside one that cannot be read.
 		{"-e", "$PS_OPTS"}, {"$PS_OPTS", "-A"}, {"-e$X"},
 	} {
@@ -2477,6 +2479,7 @@ func TestToolDenyRefuseWidePs(t *testing.T) {
 		`kill $(ps -C node -o pid= -t ttys001)`,
 		`ps -G staff -o pid= | xargs kill`,
 		`ps -N -p 123 -o pid= | xargs kill`,
+		`ps -d -p 1 -o pid= | xargs kill`,
 		`ps -o pid= | grep -v 123 | xargs kill`,
 	} {
 		if m := toolDenyClassify(command); !toolDenyRefuses(m) {
