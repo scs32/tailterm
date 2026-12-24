@@ -105,7 +105,9 @@ export function createCachedHubClient({
   let authenticationError = null,
     notification = null,
     revision = 0;
-  const listeners = new Set(),
+  // Each listener with its background check: a hidden view keeps its
+  // subscription, but no one sees what it hears.
+  const listeners = new Map(),
     pending = new Map(),
     pendingRevisions = new Map(),
     checked = new Map();
@@ -161,6 +163,8 @@ export function createCachedHubClient({
   // view subscribes, reaches the next view that does instead of no one.
   const unlistened = new Set();
   let unheard = false;
+  const attended = () =>
+    [...listeners.values()].some((background) => !background?.());
   const scope = crypto.subtle
     .digest(
       "SHA-256",
@@ -205,7 +209,7 @@ export function createCachedHubClient({
     if (notification !== null) return;
     notification = setTimeout(() => {
       notification = null;
-      if (!disposed) for (const listener of listeners) listener();
+      if (!disposed) for (const listener of listeners.keys()) listener();
     }, 0);
   }
   async function stored(path) {
@@ -366,7 +370,7 @@ export function createCachedHubClient({
         if (staleGeneration === staleAtStart) stale.delete(path);
         else again = true;
         if (recoveredOptional || changed) notify(true);
-        if (changed && unlistened.has(path) && !listeners.size) unheard = true;
+        if (changed && unlistened.has(path) && !attended()) unheard = true;
         return data;
       } catch (error) {
         if (disposed) throw error;
@@ -448,7 +452,7 @@ export function createCachedHubClient({
         (failed && now() - (checked.get(path) || 0) < refreshMs))
     ) {
       saved = true;
-      if (!listeners.size) unlistened.add(path);
+      if (!attended()) unlistened.add(path);
       // A followed read refreshes once per client session; its caller
       // keeps it current after that.
       if (
@@ -957,11 +961,13 @@ export function createCachedHubClient({
           .then(() => onEvents([], 0))
           .catch(options.onError || (() => {}));
       };
-      listeners.add(changed);
-      unlistened.clear();
-      if (unheard) {
-        unheard = false;
-        changed();
+      listeners.set(changed, options.background);
+      if (!options.background?.()) {
+        unlistened.clear();
+        if (unheard) {
+          unheard = false;
+          changed();
+        }
       }
       const view = { onEvents, onError: options.onError || (() => {}) };
       const shared = sharedFeed(task, options.after);

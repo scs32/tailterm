@@ -37,7 +37,7 @@ Order #56816 asks for the same harness, absences and sample counts. The absences
 - **Before**, "current list" needed a row for every bug and the new title on every changed bug.
 - **After**, it needs the full count and the current title on every row in the page. This is a weaker check: it cannot see a stale row that is off screen.
 - To cover that, each After sample also scrolls the whole list once the timed part is over. The sample fails unless every bug was shown and every changed bug had its current title.
-- Each After sample also records when the hub answered the last changes read of the return. The rows off screen are only known to be current from then on.
+- Each After sample also records when the hub answered the last changes read of the return, in its own column beside "current list". The rows off screen are only known to be current from then on.
 
 ## Before
 

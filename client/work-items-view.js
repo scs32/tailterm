@@ -169,6 +169,11 @@ export function createWorkItemsView({
     windowFrame = 0,
     pendingScrollTop = null,
     rowGap = null,
+    // The scroller width the row heights were measured at, and the first
+    // visible row as last seen at that width.
+    rowWidth = 0,
+    windowAnchor = null,
+    windowSize = null,
     narrativeGeneration = 0,
     searchGeneration = 0,
     searchLoading = false,
@@ -196,19 +201,22 @@ export function createWorkItemsView({
     presentation.mount(container);
   }
   // Hiding stops DOM work only. A read in flight is dropped (its list and
-  // cursor stay as they were), and the complete list, its cursor and the
-  // subscription stay, so notices keep it current in memory and a return
-  // shows it at once. Every tab switch hides every view: one already hidden
-  // keeps its background read, waiting notice and timer.
+  // cursor stay as they were) and one background read takes its place, and
+  // the complete list, its cursor and the subscription stay, so notices keep
+  // it current in memory and a return shows it at once. Every tab switch
+  // hides every view: one already hidden keeps its background read, waiting
+  // notice and timer.
   function hide() {
     const wasVisible = visible;
     itemScroll.interrupt();
     presentation.interrupt({ capture: wasVisible });
     if (!wasVisible) return;
+    const unread = loading || again || followAgain;
     visible = false;
     generation++;
     searchGeneration++;
     loading = false;
+    again = false;
     morePages = false;
     renderedKey = "";
     followAgain = false;
@@ -218,6 +226,10 @@ export function createWorkItemsView({
     hiddenFollowAt = Date.now();
     clearTimeout(hiddenTimer);
     hiddenTimer = null;
+    if (unread && memoryValid()) {
+      hiddenPending = true;
+      scheduleHiddenFollow();
+    }
   }
   // The list in memory may be shown and followed: it was read complete for
   // the current filter, by the current client, and carries a cursor.
@@ -263,7 +275,8 @@ export function createWorkItemsView({
           scheduleHiddenFollow();
         }
       },
-      { onError: () => {} },
+      // Hidden, this view must not count as the one that heard a change.
+      { onError: () => {}, background: () => !visible },
     );
   }
   // At most one background changes read per hiddenFollowMs, counted from
@@ -300,6 +313,16 @@ export function createWorkItemsView({
       subscribe();
       await follow();
       return;
+    }
+    // A return without a usable list starts clean: a background read still
+    // running is dropped, and each page is shown as it arrives.
+    if (returning) {
+      generation++;
+      loading = false;
+      again = false;
+      followAgain = false;
+      itemsKey = "";
+      forgetMemory();
     }
     // An empty root means a fresh tab switch. Paint the loading shell before
     // the first await, so the tab shows at once even with nothing cached; the
@@ -787,13 +810,17 @@ export function createWorkItemsView({
       pendingScrollTop = null;
       return;
     }
-    if (resetScroll) pendingScrollTop = 0;
+    if (resetScroll) {
+      pendingScrollTop = 0;
+      windowAnchor = null;
+    }
     if (filtered.length > WINDOW_MIN_ROWS) {
       windowed = filtered;
       renderWindow(list);
     } else {
       windowed = null;
       windowRange = null;
+      windowAnchor = null;
       pendingScrollTop = null;
       list.innerHTML = filtered.length
         ? filtered.map(rowMarkup).join("")
@@ -804,11 +831,27 @@ export function createWorkItemsView({
   }
   // Renders the rows of the windowed list near the viewport, between spacers
   // that keep the full list's height: the list scrolls, searches and anchors
-  // as a whole one, and only the rows near the viewport are in the DOM.
-  function renderWindow(list) {
+  // as a whole one, and only the rows near the viewport are in the DOM. An
+  // anchor names the row, and its place on screen, to render around instead
+  // of the scroll position.
+  function renderWindow(list, anchor = null) {
     const main = root.querySelector(".work-items-main"),
       rows = windowed,
       n = rows.length;
+    const measure = () =>
+      list.querySelectorAll("[data-work-item]").forEach((row) => {
+        rowHeights.set(
+          row.dataset.workItem,
+          row.getBoundingClientRect().height,
+        );
+      });
+    // Heights and the gap hold for one width only.
+    if (main && main.clientWidth !== rowWidth) {
+      rowWidth = main.clientWidth;
+      rowGap = null;
+      rowHeights.clear();
+      measure();
+    }
     if (rowGap === null)
       rowGap = parseFloat(getComputedStyle(list).rowGap) || 0;
     let measured = 0,
@@ -818,7 +861,7 @@ export function createWorkItemsView({
       measuredCount++;
     }
     const estimate = measuredCount ? measured / measuredCount : ROW_ESTIMATE_PX;
-    const scrollTop = pendingScrollTop ?? main?.scrollTop ?? 0;
+    let scrollTop = pendingScrollTop ?? main?.scrollTop ?? 0;
     pendingScrollTop = null;
     // The list's top in the scroller's content, whatever its scroll now.
     const listTop = main
@@ -826,13 +869,17 @@ export function createWorkItemsView({
         main.getBoundingClientRect().top +
         main.scrollTop
       : 0;
-    const viewTop = scrollTop - listTop - WINDOW_OVERSCAN_PX,
-      viewBottom =
-        scrollTop - listTop + (main?.clientHeight || 0) + WINDOW_OVERSCAN_PX;
     // at[i] is where row i starts in the full list, gaps included.
     const at = new Float64Array(n + 1);
     for (let i = 0; i < n; i++)
       at[i + 1] = at[i] + (rowHeights.get(rows[i].id) ?? estimate) + rowGap;
+    const anchored = anchor
+      ? rows.findIndex((item) => item.id === anchor.id)
+      : -1;
+    if (anchored >= 0) scrollTop = listTop + at[anchored] - anchor.top;
+    const viewTop = scrollTop - listTop - WINDOW_OVERSCAN_PX,
+      viewBottom =
+        scrollTop - listTop + (main?.clientHeight || 0) + WINDOW_OVERSCAN_PX;
     let start = 0;
     while (start < n - 1 && at[start + 1] <= viewTop) start++;
     let end = start + 1;
@@ -844,18 +891,19 @@ export function createWorkItemsView({
       (start ? spacer(at[start] - rowGap) : "") +
       rows.slice(start, end).map(rowMarkup).join("") +
       (end < n ? spacer(at[n] - at[end] - rowGap) : "");
-    list.querySelectorAll("[data-work-item]").forEach((row) => {
-      rowHeights.set(row.dataset.workItem, row.getBoundingClientRect().height);
-    });
+    measure();
     windowRange = { start, end, n, listTop, from: at[start], to: at[end] };
     if (main && !windowListened.has(main)) {
       windowListened.add(main);
       main.addEventListener("scroll", onWindowScroll, { passive: true });
+      windowAnchor = null;
+      windowSize?.disconnect();
+      if (typeof ResizeObserver === "function") {
+        windowSize = new ResizeObserver(checkWindow);
+        windowSize.observe(main);
+      }
     }
   }
-  // Moves the window, at most once a frame, when the viewport nears its
-  // edge. The first visible row keeps its place on screen, and a focused row
-  // control keeps focus while its row is still rendered.
   function onWindowScroll() {
     if (windowFrame || !windowed) return;
     const frame =
@@ -864,10 +912,34 @@ export function createWorkItemsView({
         : (run) => setTimeout(run, 0);
     windowFrame = frame(() => {
       windowFrame = 0;
-      if (!visible || !windowed || !windowRange) return;
-      const main = root.querySelector(".work-items-main"),
-        list = root.querySelector(".work-items-list");
-      if (!main || !list) return;
+      checkWindow();
+    });
+  }
+  // Moves the window when the viewport nears its edge, at most once a frame,
+  // or when the scroller's width changed. The first visible row keeps its
+  // place on screen, and a focused row control keeps focus while its row is
+  // still rendered.
+  function checkWindow() {
+    if (!visible || !windowed || !windowRange) return;
+    const main = root.querySelector(".work-items-main"),
+      list = root.querySelector(".work-items-list");
+    if (!main?.clientWidth || !list) return;
+    const bounds = main.getBoundingClientRect();
+    // After a width change the rows have already moved, so the row last seen
+    // first at the old width is the one to keep.
+    const resized = main.clientWidth !== rowWidth;
+    if (!resized) {
+      const first = [...list.querySelectorAll("[data-work-item]")].find(
+          (row) => row.getBoundingClientRect().bottom > bounds.top,
+        ),
+        rect = first?.getBoundingClientRect();
+      windowAnchor = first
+        ? {
+            id: first.dataset.workItem,
+            top: rect.top - bounds.top,
+            height: rect.height,
+          }
+        : null;
       const viewTop = main.scrollTop - windowRange.listTop,
         viewBottom = viewTop + main.clientHeight,
         margin = WINDOW_OVERSCAN_PX / 2;
@@ -877,32 +949,32 @@ export function createWorkItemsView({
           viewBottom + margin <= windowRange.to)
       )
         return;
-      const bounds = main.getBoundingClientRect(),
-        anchor = [...list.querySelectorAll("[data-work-item]")].find(
-          (row) => row.getBoundingClientRect().bottom > bounds.top,
-        ),
-        anchorID = anchor?.dataset.workItem,
-        anchorTop = anchor ? anchor.getBoundingClientRect().top : 0,
-        active = document.activeElement,
-        focused = list.contains(active) ? active : null,
-        focusedID = focused?.closest("[data-work-item]")?.dataset.workItem,
-        control = [...(focused?.attributes || [])].find((attribute) =>
-          attribute.name.startsWith("data-item-"),
-        )?.name;
-      renderWindow(list);
-      bindRows();
-      if (focusedID && control)
-        list
-          .querySelector(
-            `[data-work-item="${CSS.escape(focusedID)}"] [${control}]`,
-          )
-          ?.focus({ preventScroll: true });
-      const moved = anchorID
-        ? list.querySelector(`[data-work-item="${CSS.escape(anchorID)}"]`)
-        : null;
-      const delta = moved ? moved.getBoundingClientRect().top - anchorTop : 0;
-      if (Math.abs(delta) > 0.5) main.scrollTop += delta;
-    });
+    }
+    const active = document.activeElement,
+      focused = list.contains(active) ? active : null,
+      focusedID = focused?.closest("[data-work-item]")?.dataset.workItem,
+      control = [...(focused?.attributes || [])].find((attribute) =>
+        attribute.name.startsWith("data-item-"),
+      )?.name;
+    renderWindow(list, resized ? windowAnchor : null);
+    bindRows();
+    if (focusedID && control)
+      list
+        .querySelector(
+          `[data-work-item="${CSS.escape(focusedID)}"] [${control}]`,
+        )
+        ?.focus({ preventScroll: true });
+    const rect =
+      windowAnchor &&
+      list
+        .querySelector(`[data-work-item="${CSS.escape(windowAnchor.id)}"]`)
+        ?.getBoundingClientRect();
+    if (!rect) return;
+    // A row cut by the top edge stays cut at the same part of its height.
+    const { top, height } = windowAnchor,
+      delta =
+        rect.top - bounds.top - (top < 0 ? (top * rect.height) / height : top);
+    if (Math.abs(delta) > 0.5) main.scrollTop += delta;
   }
   async function enrichSearchHistory() {
     if (searchLoading) return;

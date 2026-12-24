@@ -42,8 +42,9 @@ const item=(index,status='open',prefix='Current')=>({
 const state={items:(count?Array.from({length:count},(_,index)=>item(index+1)):[...Array.from({length:52},(_,index)=>item(index+1)),...Array.from({length:8},(_,index)=>item(index+101,'done'))]).map((entry,index)=>({...entry,seq:index+1})),listCalls:[],changeCalls:[],changeSeq:0,changeLog:[],
   // Memory-mode switches: reset answers reset; stuck names more without
   // moving; legacy ignores limit (an older hub); gate holds the next changes
-  // read until released.
-  reset:false,stuck:false,legacy:false,gate:null,subscribes:0,stops:0};
+  // read until released. noCursor names no cursor (an older hub still);
+  // pageGate holds every list page after the first.
+  reset:false,stuck:false,legacy:false,gate:null,noCursor:false,pageGate:null,subscribes:0,stops:0};
 let notify=()=>{};
 const pagedChanges=({since,limit})=>{
   const after=Number(String(since).split('.')[0]);
@@ -64,8 +65,9 @@ const client={
   async listWorkItems(query){
     state.listCalls.push({...query});
     const filtered=state.items.filter(entry=>entry.kind===query.kind&&(!query.taskId||entry.taskId===query.taskId)&&(!query.status||entry.status===query.status));
+    if(state.pageGate&&query.after)await state.pageGate;
     const start=Number(query.after)||0,end=Math.min(start+14,filtered.length);
-    return {items:filtered.slice(start,end).map(entry=>({...entry})),next:end<filtered.length?end:0,...(cursorMode?{cursor:state.changeSeq+'.0'}:{})};
+    return {items:filtered.slice(start,end).map(entry=>({...entry})),next:end<filtered.length?end:0,...(cursorMode&&!state.noCursor?{cursor:state.changeSeq+'.0'}:{})};
   },
   ...(memoryMode?{async listWorkItemChanges(query){
     state.changeCalls.push({since:query.since,limit:query.limit,at:performance.now()});
@@ -113,6 +115,7 @@ window.qa={state,view,viewport,place,watchScroll,scrollWatch,
   titles(){return Object.fromEntries(rows().map(row=>[row.dataset.workItem,row.querySelector('[data-item-edit]').textContent]))},
   swapClient(){currentClient={...client}},
   hold(){let release;state.gate=new Promise(resolve=>release=resolve);window.release=()=>{state.gate=null;release()}},
+  holdPages(){let release;state.pageGate=new Promise(resolve=>release=resolve);window.releasePages=()=>{state.pageGate=null;release()}},
   changeAbove(id){const entry=state.items.find(candidate=>candidate.id===id);entry.title='Changed above the anchor with a much longer title '+'that wraps onto more lines '.repeat(4);entry.revision++;state.changeLog.push({seq:++state.changeSeq,id});notify([{kind:'work_item_updated',taskId:entry.taskId,data:{itemId:id,revision:entry.revision}}],0)},
 };
 </script></body></html>`;
@@ -264,6 +267,20 @@ async function memoryChecks(page, label, errors) {
   await idle();
   console.log(`${label}: switching between other tabs kept a waiting and a running background read`);
 
+  // Leaving during a changes read: the read is dropped, and one background
+  // read, with no further notice, brings its change into memory.
+  before = await calls();
+  await page.evaluate(() => { qa.hold(); qa.change(1, "Left mid-read"); });
+  await waitCalls(before.changes + 1);
+  await page.evaluate(() => { qa.hide(); window.release(); });
+  await idle();
+  assert.equal((await calls()).changes, before.changes + 2, `${label}: hidden reads after leaving mid-read`);
+  assert.equal(await page.evaluate(() => window.mutations), 0);
+  const left = await page.evaluate(() => qa.show());
+  assert.equal(left.titles.wi_bug_001, "Left mid-read wi_bug_001", `${label}: first frame after leaving mid-read`);
+  assert.equal((await calls()).list, before.list, `${label}: leaving mid-read made page reads`);
+  await idle();
+
   // R3: an older hub ignores limit and names no more; its answer is complete,
   // and past 200 it still resets to a reload.
   await page.evaluate(() => (qa.state.legacy = true));
@@ -319,6 +336,31 @@ async function memoryChecks(page, label, errors) {
   assert.equal(resubscribed.subscribes, subscriptions.subscribes + 1);
   assert.equal(resubscribed.stops, subscriptions.stops + 1);
   await page.waitForFunction(() => qa.viewport().rowCount === 500);
+  await idle();
+
+  // A return without usable memory shows rows after the first page: with a
+  // hub that names no cursor, and with a new client while a background read
+  // on the old one is still held.
+  const firstPage = async (what) => {
+    await page.evaluate(() => { qa.holdPages(); window.returned = qa.show(); });
+    await page.waitForFunction(() => document.querySelectorAll("[data-work-item]").length > 0, null, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => qa.viewport().rowCount), 14, `${label}: ${what}: rows after the first page`);
+    await page.evaluate(() => window.releasePages());
+    await page.waitForFunction(() => qa.viewport().rowCount === 500);
+  };
+  await page.evaluate(async () => { qa.state.noCursor = true; await qa.view.reload(); });
+  await page.evaluate(() => qa.hide());
+  await firstPage("no cursor");
+  await page.evaluate(async () => { await window.returned; qa.state.noCursor = false; await qa.view.reload(); });
+  await idle();
+  before = await calls();
+  await page.evaluate(() => { qa.hide(); qa.hold(); qa.change(1, "Old client"); });
+  await waitCalls(before.changes + 1);
+  await page.evaluate(() => qa.swapClient());
+  await firstPage("new client during a held read");
+  await page.evaluate(() => window.release());
+  await page.waitForFunction(() => qa.titles().wi_bug_001 === "Old client wi_bug_001");
+  await idle();
   assert.deepEqual(errors, [], `${label}: browser errors in memory checks`);
   console.log(`${label}: older hub, stuck cursor, ahead-cursor reset and a new client each behaved; only the last two reload`);
 }
@@ -376,6 +418,64 @@ async function windowChecks(page, label, errors) {
   });
   assert.ok(focus.began && focus.moved && focus.rendered, `${label}: focus fixture ${JSON.stringify(focus)}`);
   assert.deepEqual([focus.row, focus.history], [focus.id, true], `${label}: focus after the window moved ${JSON.stringify(focus)}`);
+  // A touch that began on a row the window has since replaced still ends:
+  // repaints wait for it, then go on. The events are synthetic, sent to the
+  // element a real touch would report to.
+  const touch = await page.evaluate(async () => {
+    const frames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const main = document.querySelector(".work-items-main");
+    main.scrollTop = 0;
+    for (let i = 0; i < 5; i++) await frames();
+    const row = document.querySelector('[data-work-item="' + qa.viewport().id + '"]');
+    row.dispatchEvent(new Event("touchstart", { bubbles: true }));
+    for (let step = 0; row.isConnected && step < 60; step++) {
+      main.scrollTop += 80;
+      await frames();
+    }
+    window.touched = row;
+    return { replaced: !row.isConnected, id: qa.viewport().id };
+  });
+  assert.ok(touch.replaced, `${label}: the touched row was never replaced`);
+  const titleOf = (id) => page.evaluate((id) => qa.titles()[id] || "", id);
+  const touchCalls = await page.evaluate(() => qa.state.changeCalls.length);
+  await page.evaluate((id) => qa.changeAbove(id), touch.id);
+  await page.waitForFunction((n) => qa.state.changeCalls.length > n, touchCalls);
+  await page.waitForTimeout(300);
+  assert.ok(!(await titleOf(touch.id)).startsWith("Changed above"), `${label}: a held touch was repainted under`);
+  await page.evaluate(() => window.touched.dispatchEvent(new Event("touchend", { bubbles: true })));
+  await page.waitForFunction((id) => qa.titles()[id]?.startsWith("Changed above"), touch.id, { timeout: 5000 });
+  // A width change reflows every row: the first visible row stays, and no
+  // scroll step after it is blank.
+  const size = page.viewportSize();
+  await page.evaluate(() => { const main = document.querySelector(".work-items-main"); main.scrollTop = Math.round(main.scrollHeight / 2); });
+  await page.waitForTimeout(300);
+  const rowHeight = (id) => page.evaluate((id) => document.querySelector('[data-work-item="' + id + '"]')?.getBoundingClientRect().height || 0, id);
+  for (const width of [390, size.width]) {
+    const kept = await page.evaluate(() => qa.viewport());
+    const height = await rowHeight(kept.id);
+    await page.setViewportSize({ width, height: size.height });
+    await page.waitForTimeout(300);
+    const now = await page.evaluate(() => qa.viewport());
+    assert.notEqual(await rowHeight(kept.id), height, `${label}: width ${width} did not change the row height`);
+    assert.equal(now.id, kept.id, `${label}: first visible row at width ${width}`);
+    const blank = await page.evaluate(async () => {
+      const frames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const main = document.querySelector(".work-items-main"), from = main.scrollTop;
+      let blank = 0;
+      for (const direction of [1, -1]) {
+        main.scrollTop = from;
+        for (let step = 0; step < 30; step++) {
+          await frames();
+          const bounds = main.getBoundingClientRect();
+          if (!qa.state.items.length || ![...document.querySelectorAll("[data-work-item]")].some((row) => { const r = row.getBoundingClientRect(); return r.bottom > bounds.top && r.top < bounds.bottom; })) blank++;
+          main.scrollTop += direction * Math.round(main.clientHeight * 0.4);
+        }
+      }
+      return blank;
+    });
+    assert.equal(blank, 0, `${label}: ${blank} blank scroll steps at width ${width}`);
+    await page.waitForTimeout(200);
+  }
   // A refresh in the middle keeps the reading anchor, whether the change is
   // far away or a longer title just above it.
   await page.evaluate(() => { const main = document.querySelector(".work-items-main"); main.scrollTop = Math.round(main.scrollHeight / 2); });
@@ -411,7 +511,7 @@ async function windowChecks(page, label, errors) {
   assert.equal(shown.listCalls, 0);
   assert.ok(shown.rows >= 5 && shown.rows < 200, `${label}: return rendered ${shown.rows} rows`);
   assert.deepEqual(errors, [], `${label}: browser errors in window checks`);
-  console.log(`${label}: 1200 rows windowed (${first.rows} in the DOM); a ${walk.steps}-step walk rendered all of them with no blank viewport; a focused control and the anchors held; search and return stayed windowed`);
+  console.log(`${label}: 1200 rows windowed (${first.rows} in the DOM); a ${walk.steps}-step walk rendered all of them with no blank viewport; a focused control, a touch on a replaced row, width changes and the anchors held; search and return stayed windowed`);
 }
 
 try {

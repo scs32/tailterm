@@ -1041,6 +1041,44 @@ test("a change to served data before any view subscribes reaches the first subsc
   }
 });
 
+test("a hidden view's subscription does not swallow a change the next view must hear", async () => {
+  const f = fixture(),
+    feed = feedClient(f.live);
+  const first = f.make(feed.client);
+  await first.listTasks();
+  await settle();
+  first.dispose();
+  const view = f.make(feed.client);
+  try {
+    let hidden = false,
+      background = 0;
+    view.subscribe("", () => background++, { background: () => hidden });
+    hidden = true;
+    f.response({ tasks: [{ id: "one", name: "Changed while hidden" }] });
+    const before = f.requests.length;
+    assert.equal((await view.listTasks())[0].name, "Saved project");
+    await settle(() => f.requests.length > before && background > 0);
+    assert.ok(background > 0, "the hidden view still hears the change");
+    let reloads = 0;
+    view.subscribe("", () => reloads++);
+    await settle(() => reloads > 0);
+    assert.equal(reloads, 1, "the first visible view reloads once");
+    assert.equal((await view.listTasks())[0].name, "Changed while hidden");
+
+    // With a visible view listening, a change it heard is not kept for the
+    // next one.
+    f.response({ tasks: [{ id: "one", name: "Changed while visible" }] });
+    await view.refreshConnection();
+    await settle(() => reloads > 1);
+    let later = 0;
+    view.subscribe("", () => later++);
+    await settle();
+    assert.equal(later, 0, "a heard change is not delivered again");
+  } finally {
+    view.dispose();
+  }
+});
+
 test("an unchanged refresh skips the encrypted save until the entry ages", async () => {
   const f = fixture();
   let clock = 1000,

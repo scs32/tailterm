@@ -1464,8 +1464,8 @@ function printRefresh(rows) {
 }
 function printReturn(rows) {
   const lines = [
-    "| Engine | Visible session min (changes) | Absence min (changes) | First row ms (med / max) | Current list ms (med / max) | Page reads on return: network + saved (med) | Changes reads on return (med) | Resets on return (total) | Changes reads while hidden (med) | Samples |",
-    "|---|---|---|---|---|---|---|---|---|---|",
+    "| Engine | Visible session min (changes) | Absence min (changes) | First row ms (med / max) | Current list ms (med / max) | Changes answered ms (med / max) | Page reads on return: network + saved (med) | Changes reads on return (med) | Resets on return (total) | Changes reads while hidden (med) | Samples |",
+    "|---|---|---|---|---|---|---|---|---|---|---|",
   ];
   const groups = new Map();
   for (const row of rows) {
@@ -1477,9 +1477,10 @@ function printReturn(rows) {
     const [x] = list;
     const m = (f) => median(list.map(f));
     const first = list.map((y) => y.firstRowMs),
-      fresh = list.map((y) => y.currentMs);
+      fresh = list.map((y) => y.currentMs),
+      answered = list.map((y) => y.changesAnsweredMs);
     lines.push(
-      `| ${x.engine} | ${x.session} (${x.sessionChanges}) | ${x.absence} (${x.absenceChanges}) | ${r(median(first))} / ${r(max(first))} | ${r(median(fresh))} / ${r(max(fresh))} | ${m((y) => y.networkPageReads)} + ${m((y) => y.savedPageReads)} | ${m((y) => y.changesReads)} | ${list.reduce((a, y) => a + y.resets, 0)} | ${m((y) => y.hiddenChangesReads)} | ${list.length} |`,
+      `| ${x.engine} | ${x.session} (${x.sessionChanges}) | ${x.absence} (${x.absenceChanges}) | ${r(median(first))} / ${r(max(first))} | ${r(median(fresh))} / ${r(max(fresh))} | ${r(median(answered))} / ${r(max(answered))} | ${m((y) => y.networkPageReads)} + ${m((y) => y.savedPageReads)} | ${m((y) => y.changesReads)} | ${list.reduce((a, y) => a + y.resets, 0)} | ${m((y) => y.hiddenChangesReads)} | ${list.length} |`,
     );
   }
   return lines.join("\n");

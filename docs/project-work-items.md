@@ -56,7 +56,9 @@ Leaving Bugs or Features stops only its screen updates: the complete list, its
 cursor and its feed subscription stay. While the tab is hidden, a notice that
 can change a row brings the list in memory current with a changes read, at
 most once per 20 s, without touching the page. Switching between other tabs
-does not drop or delay that read. Returning paints that list on
+does not drop or delay that read, and leaving during a changes read schedules
+one. A hidden view does not count as listening when the cached client decides
+whether a change was seen, so the next view opened still hears of it. Returning paints that list on
 the first frame, with no page reads and no loading text, and then one changes
 read covers the time since the last background read. The list is read again
 only when the data in memory cannot be brought current: the hub answers
@@ -83,7 +85,8 @@ is complete as it stands.
 A list of more than 500 matching rows keeps only the rows near the viewport in
 the page, with blank space holding the height of the rest. Scrolling reaches
 every row, the reading position holds through a refresh, and a focused row
-control keeps focus while its row stays in the page. The search box still
+control keeps focus while its row stays in the page. A width change measures
+the rows again and keeps the first visible one in place. The search box still
 filters every row in memory. The browser's own Find sees only the rows in the
 page, so use the search box for a long list.
 

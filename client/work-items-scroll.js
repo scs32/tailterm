@@ -61,6 +61,7 @@ export function createWorkItemsScroll({ getContainer, render, canRender }) {
   let renderedContext = "",
     active = false,
     touchActive = false,
+    touchTarget = null,
     timer = null,
     renderHeld = false,
     ignoredElement = null,
@@ -93,6 +94,12 @@ export function createWorkItemsScroll({ getContainer, render, canRender }) {
     return container === getContainer() ? container : null;
   }
 
+  function unwatchTouch() {
+    touchTarget?.removeEventListener?.("touchend", endTouch);
+    touchTarget?.removeEventListener?.("touchcancel", endTouch);
+    touchTarget = null;
+  }
+
   function note(event) {
     const container = current(event);
     if (!container) return;
@@ -114,10 +121,19 @@ export function createWorkItemsScroll({ getContainer, render, canRender }) {
     active = true;
     clearTimeout(timer);
     timer = null;
+    // A touch ends on the element it began on. A windowed list can remove
+    // that row during the touch, and its end then never reaches the
+    // container, so the element is listened to as well.
+    unwatchTouch();
+    if (event.target === event.currentTarget) return;
+    touchTarget = event.target;
+    touchTarget?.addEventListener?.("touchend", endTouch, { passive: true });
+    touchTarget?.addEventListener?.("touchcancel", endTouch, { passive: true });
   }
 
   function endTouch(event) {
-    if (!current(event)) return;
+    if (event.currentTarget !== touchTarget && !current(event)) return;
+    unwatchTouch();
     touchActive = false;
     if (active) scheduleIdle();
   }
@@ -127,6 +143,7 @@ export function createWorkItemsScroll({ getContainer, render, canRender }) {
     timer = null;
     renderedContext = "";
     active = false;
+    unwatchTouch();
     touchActive = false;
     renderHeld = false;
     ignoredElement = null;

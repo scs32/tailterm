@@ -400,7 +400,8 @@ async function cursorCases(browser, engine, kind) {
     );
     assert.equal(after.changes.length, before.changes.length + 1);
     // A change while the tab is hidden shows after show(), through one
-    // changes read from the saved page's cursor.
+    // changes read from the cursor of the list in memory, with no page read
+    // (bug wi_faa1b0c32280253c).
     await page.evaluate(() => window.qa.view.hide());
     await page.evaluate(() =>
       window.qa.change("wi_history", { title: "Hidden change" }),
@@ -413,11 +414,7 @@ async function cursorCases(browser, engine, kind) {
         ?.textContent.includes("Hidden change"),
     );
     after = await reads(page);
-    assert.equal(
-      after.pages,
-      before.pages + perReload,
-      `${label}: saved pages reread`,
-    );
+    assert.equal(after.pages, before.pages, `${label}: pages read on return`);
     assert.equal(after.changes.length, before.changes.length + 1);
     // A failing changes read makes one changes read per notice and keeps
     // the rows on screen, which may be newer than the saved pages (review
