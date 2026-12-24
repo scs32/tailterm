@@ -55,7 +55,8 @@ The list stays in memory across tab switches (bug `wi_faa1b0c32280253c`).
 Leaving Bugs or Features stops only its screen updates: the complete list, its
 cursor and its feed subscription stay. While the tab is hidden, a notice that
 can change a row brings the list in memory current with a changes read, at
-most once per 20 s, without touching the page. Returning paints that list on
+most once per 20 s, without touching the page. Switching between other tabs
+does not drop or delay that read. Returning paints that list on
 the first frame, with no page reads and no loading text, and then one changes
 read covers the time since the last background read. The list is read again
 only when the data in memory cannot be brought current: the hub answers
@@ -70,13 +71,21 @@ the new cursor and `more: true` when rows remain after it, and the view asks
 again from there. One item changed many times counts once. A page names the
 current state of each item, so an item changed again later can come on a later
 page too. The view follows `more` for up to 10 pages (2,000 items) per read,
-then continues on the next read without a reset. The bound: the hub prunes
-neither log, so any cursor it issued stays readable. Only a cursor ahead of
-the hub resets. Each page holds at most 200 distinct items and scans the log
+then continues on the next read without a reset. That is a bound on the size
+of one read, not a retention limit: the hub prunes neither log, so any cursor
+it issued stays readable however old it is. Only a cursor ahead of the hub
+resets. Each page holds at most 200 distinct items and scans the log
 rows between its two cursors. A changes read without `limit` (an older
 client) is answered as before: every changed item, or `reset` past 200. A
 paged answer from an older hub, which ignores `limit` and names no `more`,
 is complete as it stands.
+
+A list of more than 500 matching rows keeps only the rows near the viewport in
+the page, with blank space holding the height of the rest. Scrolling reaches
+every row, the reading position holds through a refresh, and a focused row
+control keeps focus while its row stays in the page. The search box still
+filters every row in memory. The browser's own Find sees only the rows in the
+page, so use the search box for a long list.
 
 Board refreshes normally fetch only messages newer than the saved conversation.
 The project detail on Board and Projects reads the project without its roster

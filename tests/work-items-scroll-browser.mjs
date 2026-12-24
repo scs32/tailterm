@@ -239,6 +239,31 @@ async function memoryChecks(page, label, errors) {
   assert.equal(ids, 500, `${label}: rows after a held read`);
   assert.equal((await calls()).list, before.list, `${label}: a held read made page reads`);
 
+  // D1: every tab switch hides every view, so a hidden view is hidden again
+  // while its background read waits or runs. The read still happens once,
+  // with no further notice, and the first frame on return shows it.
+  before = await calls();
+  await page.evaluate(() => { qa.hide(); qa.change(1, "Switched"); });
+  await page.waitForTimeout(HIDDEN_MS / 2);
+  await page.evaluate(() => qa.view.hide());
+  await waitCalls(before.changes + 1);
+  await idle();
+  assert.equal((await calls()).changes, before.changes + 1, `${label}: a second hide while a read waited`);
+  const switched = await page.evaluate(() => qa.show());
+  assert.equal(switched.titles.wi_bug_001, "Switched wi_bug_001", `${label}: first frame after a second hide while a read waited`);
+  await idle();
+  before = await calls();
+  await page.evaluate(() => { qa.hide(); qa.hold(); qa.change(2, "Switched twice"); });
+  await waitCalls(before.changes + 1);
+  await page.evaluate(() => { qa.view.hide(); window.release(); });
+  await idle();
+  assert.equal((await calls()).changes, before.changes + 1, `${label}: a second hide during a read`);
+  const twice = await page.evaluate(() => qa.show());
+  assert.equal(twice.titles.wi_bug_002, "Switched twice wi_bug_002", `${label}: first frame after a second hide during a read`);
+  assert.equal((await calls()).list, before.list, `${label}: a second hide made page reads`);
+  await idle();
+  console.log(`${label}: switching between other tabs kept a waiting and a running background read`);
+
   // R3: an older hub ignores limit and names no more; its answer is complete,
   // and past 200 it still resets to a reload.
   await page.evaluate(() => (qa.state.legacy = true));
@@ -330,6 +355,27 @@ async function windowChecks(page, label, errors) {
   assert.equal(walk.blank, 0, `${label}: ${walk.blank} scroll steps showed no row`);
   assert.equal(walk.seen, 1200, `${label}: scrolling rendered ${walk.seen} of 1200 rows`);
   assert.ok(walk.last, `${label}: the last row is reachable`);
+  // D2: a focused row control keeps focus when the window moves and its row
+  // is still rendered.
+  const focus = await page.evaluate(async () => {
+    const frames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const main = document.querySelector(".work-items-main");
+    main.scrollTop = 0;
+    for (let i = 0; i < 5; i++) await frames();
+    const bounds = main.getBoundingClientRect();
+    const row = [...document.querySelectorAll("[data-work-item]")].filter((entry) => entry.getBoundingClientRect().bottom <= bounds.bottom).at(-1);
+    const id = row.dataset.workItem, button = row.querySelector("[data-item-history]");
+    button.focus({ preventScroll: true });
+    const began = document.activeElement === button;
+    for (let step = 0; button.isConnected && step < 40; step++) {
+      main.scrollTop += 80;
+      await frames();
+    }
+    const active = document.activeElement;
+    return { id, began, moved: !button.isConnected, rendered: Boolean(document.querySelector('[data-work-item="' + id + '"]')), row: active?.closest?.("[data-work-item]")?.dataset.workItem, history: Boolean(active?.hasAttribute?.("data-item-history")) };
+  });
+  assert.ok(focus.began && focus.moved && focus.rendered, `${label}: focus fixture ${JSON.stringify(focus)}`);
+  assert.deepEqual([focus.row, focus.history], [focus.id, true], `${label}: focus after the window moved ${JSON.stringify(focus)}`);
   // A refresh in the middle keeps the reading anchor, whether the change is
   // far away or a longer title just above it.
   await page.evaluate(() => { const main = document.querySelector(".work-items-main"); main.scrollTop = Math.round(main.scrollHeight / 2); });
@@ -365,7 +411,7 @@ async function windowChecks(page, label, errors) {
   assert.equal(shown.listCalls, 0);
   assert.ok(shown.rows >= 5 && shown.rows < 200, `${label}: return rendered ${shown.rows} rows`);
   assert.deepEqual(errors, [], `${label}: browser errors in window checks`);
-  console.log(`${label}: 1200 rows windowed (${first.rows} in the DOM); a ${walk.steps}-step walk rendered all of them with no blank viewport; anchors held through refreshes; search and return stayed windowed`);
+  console.log(`${label}: 1200 rows windowed (${first.rows} in the DOM); a ${walk.steps}-step walk rendered all of them with no blank viewport; a focused control and the anchors held; search and return stayed windowed`);
 }
 
 try {

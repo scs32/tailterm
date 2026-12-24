@@ -198,9 +198,13 @@ export function createWorkItemsView({
   // Hiding stops DOM work only. A read in flight is dropped (its list and
   // cursor stay as they were), and the complete list, its cursor and the
   // subscription stay, so notices keep it current in memory and a return
-  // shows it at once.
+  // shows it at once. Every tab switch hides every view: one already hidden
+  // keeps its background read, waiting notice and timer.
   function hide() {
     const wasVisible = visible;
+    itemScroll.interrupt();
+    presentation.interrupt({ capture: wasVisible });
+    if (!wasVisible) return;
     visible = false;
     generation++;
     searchGeneration++;
@@ -214,8 +218,6 @@ export function createWorkItemsView({
     hiddenFollowAt = Date.now();
     clearTimeout(hiddenTimer);
     hiddenTimer = null;
-    itemScroll.interrupt();
-    presentation.interrupt({ capture: wasVisible });
   }
   // The list in memory may be shown and followed: it was read complete for
   // the current filter, by the current client, and carries a cursor.
@@ -852,7 +854,8 @@ export function createWorkItemsView({
     }
   }
   // Moves the window, at most once a frame, when the viewport nears its
-  // edge. The first visible row keeps its place on screen.
+  // edge. The first visible row keeps its place on screen, and a focused row
+  // control keeps focus while its row is still rendered.
   function onWindowScroll() {
     if (windowFrame || !windowed) return;
     const frame =
@@ -879,9 +882,21 @@ export function createWorkItemsView({
           (row) => row.getBoundingClientRect().bottom > bounds.top,
         ),
         anchorID = anchor?.dataset.workItem,
-        anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
+        anchorTop = anchor ? anchor.getBoundingClientRect().top : 0,
+        active = document.activeElement,
+        focused = list.contains(active) ? active : null,
+        focusedID = focused?.closest("[data-work-item]")?.dataset.workItem,
+        control = [...(focused?.attributes || [])].find((attribute) =>
+          attribute.name.startsWith("data-item-"),
+        )?.name;
       renderWindow(list);
       bindRows();
+      if (focusedID && control)
+        list
+          .querySelector(
+            `[data-work-item="${CSS.escape(focusedID)}"] [${control}]`,
+          )
+          ?.focus({ preventScroll: true });
       const moved = anchorID
         ? list.querySelector(`[data-work-item="${CSS.escape(anchorID)}"]`)
         : null;

@@ -967,6 +967,11 @@ async function fixturePage({
       await sleep(3000);
       const net = log.slice(logFrom);
       const viewReads = reads.slice(readsFrom);
+      const changesReads = net.filter(
+        (entry) => entry.route === "work-items changes",
+      );
+      const resets = stats.resets - returnResetsFrom;
+      const rows = document.querySelectorAll(ROW_SELECTOR).length;
       return {
         sessionCaughtUp: caughtUp.painted >= 0,
         hiddenMs: t0 - hiddenAt,
@@ -978,12 +983,47 @@ async function fixturePage({
         pageReads: viewReads.length,
         networkPageReads: viewReads.filter((read) => read.network).length,
         savedPageReads: viewReads.filter((read) => !read.network).length,
-        changesReads: net.filter(
-          (entry) => entry.route === "work-items changes",
-        ).length,
-        resets: stats.resets - returnResetsFrom,
+        changesReads: changesReads.length,
+        // When the hub had answered the last changes read of the return: the
+        // rows off screen, which currentMs does not see, are current after it.
+        changesAnsweredMs: changesReads.length
+          ? Math.max(...changesReads.map((entry) => entry.end)) - t0
+          : -1,
+        resets,
         changedTotal: changedTitles.size,
-        rows: document.querySelectorAll(ROW_SELECTOR).length,
+        rows,
+        walk: await window.qa.walk(),
+      };
+    },
+    // Untimed: scrolls the whole list and reports the bugs never rendered and
+    // the changed bugs whose row did not show the current title, so a
+    // windowed list is checked in full as a list of every row is.
+    async walk() {
+      const frames = () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        );
+      const main = document.querySelector("#mode-view .work-items-main");
+      const shown = new Map();
+      main.scrollTop = 0;
+      let steps = 0;
+      for (;;) {
+        await frames();
+        for (const row of document.querySelectorAll(ROW_SELECTOR))
+          shown.set(
+            row.dataset.workItem,
+            row.querySelector(".work-item-title")?.textContent,
+          );
+        if (main.scrollTop + main.clientHeight >= main.scrollHeight - 1) break;
+        if (++steps > 5000) break;
+        main.scrollTop += Math.round(main.clientHeight * 0.8);
+      }
+      return {
+        steps,
+        missing: bugs.filter((x) => !shown.has(x.id)).length,
+        stale: [...changedTitles].filter(
+          ([id, title]) => shown.get(id) !== title,
+        ).length,
       };
     },
     // k4: from a complete visible Bugs list, change the first project's
@@ -1351,8 +1391,15 @@ async function measureReturn(browser, origin, engine, pageMs) {
             errors: [...errors],
           });
           console.error(
-            `${engine} return S=${session} A=${absence} #${s}: first row ${r(result.firstRowMs)} ms, current ${r(result.currentMs)} ms, page reads ${result.networkPageReads} network + ${result.savedPageReads} saved, changes ${result.changesReads}, resets ${result.resets}, hidden changes reads ${result.hiddenChangesReads}`,
+            `${engine} return S=${session} A=${absence} #${s}: first row ${r(result.firstRowMs)} ms, current ${r(result.currentMs)} ms, page reads ${result.networkPageReads} network + ${result.savedPageReads} saved, changes ${result.changesReads}, resets ${result.resets}, hidden changes reads ${result.hiddenChangesReads}, changes answered ${r(result.changesAnsweredMs)} ms, walk ${JSON.stringify(result.walk)}`,
           );
+          // The run goes on, so the raw samples are written, and then fails.
+          if (result.walk.missing || result.walk.stale) {
+            process.exitCode = 1;
+            console.error(
+              `${engine} return S=${session} A=${absence} #${s}: FAILED, the list walked to its end was not current`,
+            );
+          }
         } finally {
           await context.close();
         }

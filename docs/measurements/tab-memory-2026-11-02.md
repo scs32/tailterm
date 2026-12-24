@@ -30,6 +30,15 @@ node scripts/verify-matrix-host-lock.mjs exec --exclusive ... -- env TEST_BROWSE
   node tests/measure/work-items-fetch.mjs
 ```
 
+### How the After harness differs
+
+Order #56816 asks for the same harness, absences and sample counts. The absences, counts, settings and fixture stay the same. One check had to change, because a list of more than 500 rows now keeps only the rows near the viewport in the page:
+
+- **Before**, "current list" needed a row for every bug and the new title on every changed bug.
+- **After**, it needs the full count and the current title on every row in the page. This is a weaker check: it cannot see a stale row that is off screen.
+- To cover that, each After sample also scrolls the whole list once the timed part is over. The sample fails unless every bug was shown and every changed bug had its current title.
+- Each After sample also records when the hub answered the last changes read of the return. The rows off screen are only known to be current from then on.
+
 ## Before
 
 Milliseconds. "Pages" are the list pages read on return, from the network and from saved data.
@@ -54,7 +63,14 @@ Render probe: painting the full list of 1,089 rows from memory took 160 ms media
 - **Every return re-read the list.** Even without a reset, all 6 saved pages were read and rendered again, so the current list took at least 319 ms.
 - **Painting all rows is slow by itself.** 160 ms median is over the 100 ms aim set for this fix.
 
-### Raw samples
+## Bounds after the change
+
+- **While hidden:** at most one background read per 20 seconds for each view.
+- **Changes read:** at most 200 different items a page and 10 pages a read. More than that continues on the next read, without a reset.
+- **Not a retention limit:** the hub does not prune its change log, so a cursor does not expire with age. Only a cursor ahead of the hub makes the list reload from the hub's side.
+- **Rows in the page:** past 500 matching rows, only those near the viewport.
+
+## Raw Before samples
 
 In `tailterm-artifacts/builder-2280253c/before/`:
 
