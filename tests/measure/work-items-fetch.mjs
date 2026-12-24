@@ -867,17 +867,24 @@ async function fixturePage({
     /Loading/.test(
       document.querySelector("#mode-view .work-items-empty")?.textContent || "",
     );
-  // A current list: every changed bug shows its last title, every bug has a
-  // row, and no loading text is on screen.
-  const current = (expected) => {
+  // A current list: no loading text, the count names every bug, and every
+  // row on screen shows the bug's current title. A list of every row (before
+  // bug wi_faa1b0c32280253c's window) checks all of them; a windowed list
+  // checks the rows near the viewport, the ones on screen.
+  const byId = new Map(items.map((x) => [x.id, x]));
+  const current = () => {
     if (loadingShown()) return false;
-    if (document.querySelectorAll(ROW_SELECTOR).length !== bugs.length)
+    if (
+      document.querySelector("#mode-view .count-badge")?.textContent !==
+      String(bugs.length)
+    )
       return false;
-    for (const [id, title] of expected) {
-      const row = document.querySelector(
-        `#mode-view [data-work-item="${id}"] .work-item-title`,
-      );
-      if (row?.textContent !== title) return false;
+    const rows = document.querySelectorAll(ROW_SELECTOR);
+    if (!rows.length) return false;
+    for (const row of rows) {
+      const item = byId.get(row.dataset.workItem);
+      if (row.querySelector(".work-item-title")?.textContent !== item?.title)
+        return false;
     }
     return true;
   };
@@ -927,12 +934,12 @@ async function fixturePage({
     // and the first painted current list.
     async returnTrip(sessionChanges, sessionMs, absenceChanges, absenceMs) {
       document.querySelector('header [data-mode="bugs"]').click();
-      const loaded = await until(() => current(changedTitles));
+      const loaded = await until(() => current());
       if (loaded.painted < 0) throw new Error("first load never completed");
       await sleep(1000);
       await window.qa.idle();
       await spread(sessionChanges, sessionMs);
-      const caughtUp = await until(() => current(changedTitles), 30000);
+      const caughtUp = await until(() => current(), 30000);
       await sleep(500);
       await window.qa.idle();
       document.querySelector('header [data-mode="board"]').click();
@@ -951,12 +958,11 @@ async function fixturePage({
       const logFrom = log.length,
         readsFrom = reads.length,
         returnResetsFrom = stats.resets;
-      const expected = new Map(changedTitles);
       const t0 = performance.now();
       document.querySelector('header [data-mode="bugs"]').click();
       const [row, fresh] = await Promise.all([
         until(() => !!document.querySelector(ROW_SELECTOR)),
-        until(() => current(expected)),
+        until(() => current()),
       ]);
       await sleep(3000);
       const net = log.slice(logFrom);
@@ -987,7 +993,7 @@ async function fixturePage({
     // frame after the new list is in the DOM.
     async renderProbe(count) {
       document.querySelector('header [data-mode="bugs"]').click();
-      if ((await until(() => current(changedTitles))).painted < 0)
+      if ((await until(() => current())).painted < 0)
         throw new Error("probe load never completed");
       await sleep(1000);
       await window.qa.idle();
@@ -1014,7 +1020,9 @@ async function fixturePage({
           return (
             next &&
             next.dataset.probe === undefined &&
-            next.querySelectorAll(".work-item").length === bugs.length
+            next.querySelector(".work-item") &&
+            document.querySelector("#mode-view .count-badge")?.textContent ===
+              String(bugs.length)
           );
         }, 30000);
         // The render waits for both reads of its follow: the anchor is the

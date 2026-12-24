@@ -863,7 +863,9 @@ export function createCachedHubClient({
     },
     // An uncached changes-since read. A reset, or an answer that is not a
     // changes answer (a hub that ignored since), marks every work-items read
-    // dirty, so the caller's full reload waits for the network.
+    // dirty, so the caller's full reload waits for the network. A paged
+    // answer (limit, more) is an ordinary changes answer: the caller reads
+    // on from its cursor.
     listWorkItemChanges: async (params) => {
       if (disposed) throw new Error("Workspace is locked.");
       const data = await client.request("/v1/work-items" + query(params), {

@@ -129,12 +129,17 @@ type workItemListPage struct {
 	Cursor  string `json:"cursor"`
 	Changes bool   `json:"changes,omitempty"`
 	Reset   bool   `json:"reset,omitempty"`
+	More    bool   `json:"more,omitempty"`
 }
 
 // writeWorkItemList answers both list routes. A page read carries the cursor.
 // since=CURSOR returns every item of the task and kind changed after it, of
 // any status, so a caller learns which rows left its status filter; reset asks
-// it to reload the whole list instead.
+// it to reload the whole list instead. With limit=N as well (bug
+// wi_faa1b0c32280253c) the answer is one page of at most N changed items and
+// more says to ask again since its cursor; only a cursor ahead of the hub
+// resets. Without limit the answer is unchanged: every changed item, or a
+// reset past one page.
 func (s *Server) writeWorkItemList(w http.ResponseWriter, r *http.Request, task string) {
 	kind, status, after, limit := workItemFilters(r)
 	q := r.URL.Query()
@@ -144,12 +149,18 @@ func (s *Server) writeWorkItemList(w http.ResponseWriter, r *http.Request, task 
 			writeError(w, http.StatusBadRequest, "since needs a cursor from a list page and no after or status")
 			return
 		}
-		changes, err := s.store.ListWorkItemChanges(r.Context(), task, kind, since)
+		var changes store.WorkItemChanges
+		var err error
+		if paged := queryInt(r, "limit", 0); paged > 0 {
+			changes, err = s.store.ListWorkItemChangesPage(r.Context(), task, kind, since, int(min(paged, api.MaxLimit)))
+		} else {
+			changes, err = s.store.ListWorkItemChanges(r.Context(), task, kind, since)
+		}
 		if err != nil {
 			fail(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, workItemListPage{WorkItemList: api.WorkItemList{Items: changes.Items}, Cursor: changes.Cursor.String(), Changes: !changes.Reset, Reset: changes.Reset})
+		writeJSON(w, http.StatusOK, workItemListPage{WorkItemList: api.WorkItemList{Items: changes.Items}, Cursor: changes.Cursor.String(), Changes: !changes.Reset, Reset: changes.Reset, More: changes.More})
 		return
 	}
 	cursor, err := s.store.CurrentWorkItemCursor(r.Context())

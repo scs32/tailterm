@@ -44,13 +44,39 @@ for the items created, updated or sent since that cursor
 that still matches the status filter replaces its row or is inserted by its
 place in the list; one that no longer matches leaves. Messages, agent lifecycle
 events and heartbeats alone change no row and read nothing. The view reloads
-every page instead when the hub names no cursor (an older hub), answers
-`reset` (its cursor is ahead of the hub, or more than 200 items changed) or the
-changes read fails, and after its own edits and sends. A tab revisit serves the
-saved pages and then one changes read brings them current. Only a changed
+every page instead when the hub names no cursor (an older hub) or answers
+`reset`, and after its own edits and sends. A failed changes read keeps the
+list and cursor until the next notice. Only a changed
 item's search history is refetched, so a narrative or message write that does
 not change an item's revision can leave its search text stale until the next
 full reload. An estimate save changes no list row and is not sent.
+
+The list stays in memory across tab switches (bug `wi_faa1b0c32280253c`).
+Leaving Bugs or Features stops only its screen updates: the complete list, its
+cursor and its feed subscription stay. While the tab is hidden, a notice that
+can change a row brings the list in memory current with a changes read, at
+most once per 20 s, without touching the page. Returning paints that list on
+the first frame, with no page reads and no loading text, and then one changes
+read covers the time since the last background read. The list is read again
+only when the data in memory cannot be brought current: the hub answers
+`reset`, the hub client changed (a vault lock and unlock, or a different hub),
+the filter or project changed, or the hub names no cursor. A first visit in a
+browser session reads the saved pages as before.
+
+Changes are read in pages (`...&since=CURSOR&limit=200`). The hub scans its
+change log, then its dispatch log, in order from the cursor and stops before
+the row that would add a 201st distinct item. It answers with that point as
+the new cursor and `more: true` when rows remain after it, and the view asks
+again from there. One item changed many times counts once. A page names the
+current state of each item, so an item changed again later can come on a later
+page too. The view follows `more` for up to 10 pages (2,000 items) per read,
+then continues on the next read without a reset. The bound: the hub prunes
+neither log, so any cursor it issued stays readable. Only a cursor ahead of
+the hub resets. Each page holds at most 200 distinct items and scans the log
+rows between its two cursors. A changes read without `limit` (an older
+client) is answered as before: every changed item, or `reset` past 200. A
+paged answer from an older hub, which ignores `limit` and names no `more`,
+is complete as it stands.
 
 Board refreshes normally fetch only messages newer than the saved conversation.
 The project detail on Board and Projects reads the project without its roster

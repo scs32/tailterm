@@ -1742,3 +1742,61 @@ test("a changes read that resets, or is not a changes answer, makes the next wor
     view.dispose();
   }
 });
+
+// Bug wi_faa1b0c32280253c: a paged changes read passes its limit to the hub,
+// and a page that names more leaves the saved pages alone; only a reset makes
+// the next page read wait for the hub.
+test("a paged changes read passes its limit, and more is not a reset", async () => {
+  const page = {
+    items: [{ id: "wi_1", title: "Saved" }],
+    next: 0,
+    cursor: "1.0",
+  };
+  let changes = {
+    items: [{ id: "wi_1", title: "Paged" }],
+    next: 0,
+    cursor: "5.0",
+    changes: true,
+    more: true,
+  };
+  const f = routedFixture((url) =>
+      url.searchParams.has("since") ? changes : page,
+    ),
+    view = f.make(f.live, { now: () => 0 });
+  try {
+    await view.listWorkItems({ kind: "bug" }, { followed: true });
+    await settle();
+    let before = f.requests.length;
+    assert.deepEqual(
+      await view.listWorkItemChanges({ kind: "bug", since: "1.0", limit: 200 }),
+      changes,
+    );
+    changes = { items: [], next: 0, cursor: "9.0", changes: true };
+    await view.listWorkItemChanges({ kind: "bug", since: "5.0", limit: 200 });
+    assert.equal(
+      (await view.listWorkItems({ kind: "bug" }, { followed: true })).items[0]
+        .title,
+      "Saved",
+      "pages with more leave the page saved",
+    );
+    assert.deepEqual(f.since(before), [
+      "/v1/work-items?kind=bug&since=1.0&limit=200",
+      "/v1/work-items?kind=bug&since=5.0&limit=200",
+    ]);
+    changes = { items: [], next: 0, cursor: "9.0", reset: true };
+    page.items = [{ id: "wi_1", title: "Reloaded" }];
+    before = f.requests.length;
+    await view.listWorkItemChanges({ kind: "bug", since: "99.0", limit: 200 });
+    assert.equal(
+      (await view.listWorkItems({ kind: "bug" }, { followed: true })).items[0]
+        .title,
+      "Reloaded",
+    );
+    assert.deepEqual(f.since(before), [
+      "/v1/work-items?kind=bug&since=99.0&limit=200",
+      "/v1/work-items?kind=bug",
+    ]);
+  } finally {
+    view.dispose();
+  }
+});

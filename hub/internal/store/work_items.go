@@ -1152,12 +1152,15 @@ func (s *Store) CurrentWorkItemCursor(ctx context.Context) (WorkItemCursor, erro
 }
 
 // WorkItemChanges answers a changes-since read. Reset means the caller must
-// reload the whole list instead: its cursor is ahead of this hub, or more
-// items changed than one page holds.
+// reload the whole list instead: its cursor is ahead of this hub, or, on a
+// read without a limit, more items changed than one page holds. More, on a
+// paged read only, means changes remain after Cursor: the caller asks again
+// since it.
 type WorkItemChanges struct {
 	Items  []api.WorkItem
 	Cursor WorkItemCursor
 	Reset  bool
+	More   bool
 }
 
 // ListWorkItemChanges returns the current state of every item of the given
@@ -1223,4 +1226,121 @@ func (s *Store) ListWorkItemChanges(ctx context.Context, taskID, kind string, si
 		}
 	}
 	return WorkItemChanges{Items: items, Cursor: current}, nil
+}
+
+// ListWorkItemChangesPage is the paged changes-since read (bug
+// wi_faa1b0c32280253c). It scans the change log, then the dispatch log, in
+// seq order from since, and stops before the row that would add a distinct
+// item past limit (clamped to api.MaxLimit; 0 means api.MaxLimit). Cursor is
+// the point the scan reached and More says rows remain after it, so a caller
+// that applies each page in order and asks again while More ends at the
+// current state. Every page returns the current state of each item it names:
+// an item changed again later can come on a later page too, and applying it
+// twice is harmless. Only a cursor ahead of this hub resets. The hub prunes
+// neither log, so any earlier cursor stays readable; the rows a page scans are
+// the log rows between since and its cursor.
+func (s *Store) ListWorkItemChangesPage(ctx context.Context, taskID, kind string, since WorkItemCursor, limit int) (WorkItemChanges, error) {
+	if since.Change < 0 || since.Dispatch < 0 || (taskID != "" && !api.ValidID(taskID, "tsk")) || (kind != "" && !validWorkItemKind(kind)) {
+		return WorkItemChanges{}, api.ErrInvalid
+	}
+	if limit <= 0 || limit > api.MaxLimit {
+		limit = api.MaxLimit
+	}
+	if taskID != "" {
+		if _, err := s.GetTask(ctx, taskID); err != nil {
+			return WorkItemChanges{}, err
+		}
+	}
+	// Rows above current may commit while this reads; every scan stops at
+	// current, so they wait for the next read.
+	current, err := s.CurrentWorkItemCursor(ctx)
+	if err != nil {
+		return WorkItemChanges{}, err
+	}
+	if since.Change > current.Change || since.Dispatch > current.Dispatch {
+		return WorkItemChanges{Items: []api.WorkItem{}, Cursor: current, Reset: true}, nil
+	}
+	ids := map[string]bool{}
+	order := []string{}
+	// scan takes rows of one log after from, up to to, in seq order, and
+	// returns the seq it reached: to, or the seq before the first row whose
+	// item would not fit. The rows are closed before any other read, since
+	// the store has one connection.
+	scan := func(table string, from, to int64) (int64, error) {
+		query := `SELECT l.seq,l.item_id FROM ` + table + ` l JOIN work_items w ON w.id=l.item_id WHERE l.seq>? AND l.seq<=?`
+		args := []any{from, to}
+		if taskID != "" {
+			query += ` AND w.task_id=?`
+			args = append(args, taskID)
+		}
+		if kind != "" {
+			query += ` AND w.kind=?`
+			args = append(args, kind)
+		}
+		rows, err := s.db.QueryContext(ctx, query+` ORDER BY l.seq`, args...)
+		if err != nil {
+			return 0, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var seq int64
+			var id string
+			if err := rows.Scan(&seq, &id); err != nil {
+				return 0, err
+			}
+			if ids[id] {
+				continue
+			}
+			if len(order) == limit {
+				return seq - 1, nil
+			}
+			ids[id] = true
+			order = append(order, id)
+		}
+		return to, rows.Err()
+	}
+	cursor := since
+	if cursor.Change, err = scan("work_item_changes", since.Change, current.Change); err != nil {
+		return WorkItemChanges{}, err
+	}
+	// The dispatch log is read only once the change log is exhausted, so the
+	// cursor never passes a dispatch row it did not scan.
+	if cursor.Change == current.Change {
+		if cursor.Dispatch, err = scan("work_item_dispatches", since.Dispatch, current.Dispatch); err != nil {
+			return WorkItemChanges{}, err
+		}
+	}
+	items := []api.WorkItem{}
+	if len(order) > 0 {
+		args := make([]any, len(order))
+		for i, id := range order {
+			args[i] = id
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT `+workItemCols+` FROM work_items WHERE id IN (?`+strings.Repeat(",?", len(order)-1)+`) ORDER BY seq`, args...)
+		if err != nil {
+			return WorkItemChanges{}, err
+		}
+		for rows.Next() {
+			item, err := scanWorkItem(rows)
+			if err != nil {
+				rows.Close()
+				return WorkItemChanges{}, err
+			}
+			items = append(items, item)
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return WorkItemChanges{}, err
+		}
+		rows.Close()
+	}
+	for i := range items {
+		if err = loadLastDispatch(s.db, ctx, &items[i]); err != nil {
+			return WorkItemChanges{}, err
+		}
+		if items[i].Budget, err = loadTokenBudget(ctx, s.db, items[i].TaskID, items[i].ID); err != nil {
+			return WorkItemChanges{}, err
+		}
+	}
+	return WorkItemChanges{Items: items, Cursor: cursor, More: cursor != current}, nil
 }

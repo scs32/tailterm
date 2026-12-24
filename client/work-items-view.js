@@ -40,6 +40,24 @@ const priorities = {
 };
 // The hub's page limit (api.MaxLimit).
 const PAGE_LIMIT = 200;
+// A changes read asks for pages of at most PAGE_LIMIT items and follows the
+// hub's more for at most this many pages before it yields; the next read
+// continues from the cursor reached (bug wi_faa1b0c32280253c).
+const FOLLOW_PAGES = 10;
+// While the view is hidden, relevant notices bring its list in memory current
+// at most once per this many ms (the cached client's refresh interval).
+const HIDDEN_FOLLOW_MS = 20000;
+// A list longer than this renders a window: the rows near the viewport, with
+// spacers holding the height of the rest (bug wi_faa1b0c32280253c, k4). A full
+// render of 1,089 rows from memory took 160 ms median and 241 ms max in WebKit
+// (docs/measurements/tab-memory-2026-11-02.md); 500 rows fit the 100 ms
+// budget, so shorter lists render whole.
+const WINDOW_MIN_ROWS = 500;
+// Rows are rendered this far above and below the viewport, and the window
+// moves once the viewport comes within half of it.
+const WINDOW_OVERSCAN_PX = 800;
+// The height assumed for a row not yet rendered, until rows are measured.
+const ROW_ESTIMATE_PX = 60;
 // Feed events that cannot change a work-item row. Every other event, and a
 // cache notice, asks the hub for the items changed since the list's cursor.
 const ROW_NEUTRAL_EVENTS = new Set([
@@ -56,18 +74,26 @@ const ROW_NEUTRAL_EVENTS = new Set([
   "resumed",
   "agent_cleanup",
 ]);
-// The componentwise minimum of two "CHANGE.DISPATCH" cursors: the oldest
-// point every page of a read is current from. null when either is missing.
 const parseCursor = (cursor) => {
   const match = /^(\d+)\.(\d+)$/.exec(cursor ?? "");
   return match ? [Number(match[1]), Number(match[2])] : null;
 };
+// The componentwise minimum of two "CHANGE.DISPATCH" cursors: the oldest
+// point every page of a read is current from. null when either is missing.
 export function minCursor(a, b) {
   const x = parseCursor(a),
     y = parseCursor(b);
   if (!x || !y) return null;
   return `${Math.min(x[0], y[0])}.${Math.min(x[1], y[1])}`;
 }
+// Whether cursor b is past a: no part behind and one part ahead.
+const advances = (a, b) => {
+  const x = parseCursor(a),
+    y = parseCursor(b);
+  return (
+    !!x && !!y && y[0] >= x[0] && y[1] >= x[1] && (y[0] > x[0] || y[1] > x[1])
+  );
+};
 const options = (values, selected) =>
   Object.entries(values)
     .map(
@@ -86,6 +112,7 @@ export function createWorkItemsView({
   configure,
   openBoard,
   draftPersistence,
+  hiddenFollowMs = HIDDEN_FOLLOW_MS,
 }) {
   const plural = kind === "bug" ? "Bugs" : "Features",
     singular = kind === "bug" ? "Bug" : "Feature";
@@ -125,11 +152,31 @@ export function createWorkItemsView({
     // A repaint the presentation released while a read was loading. The
     // read may end without a render of its own, so its end paints it.
     heldRender = false,
+    // The list in memory outlives the DOM (bug wi_faa1b0c32280253c): hiding
+    // the view keeps items, their filter, cursor and the subscription, and
+    // relevant notices while hidden apply changes to memory at most once per
+    // hiddenFollowMs. memoryClient is the client the list was read from; a
+    // different client means the data is gone and the list is read again.
+    memoryClient = null,
+    subscriptionClient = null,
+    hiddenPending = false,
+    hiddenTimer = null,
+    hiddenFollowAt = 0,
+    // The windowed list: the filtered rows it covers, the range rendered and
+    // the scroll position the next window is computed for.
+    windowed = null,
+    windowRange = null,
+    windowFrame = 0,
+    pendingScrollTop = null,
+    rowGap = null,
     narrativeGeneration = 0,
     searchGeneration = 0,
     searchLoading = false,
     searchMore = false;
   const searchHistory = new Map();
+  // Measured row heights by item id, for the window's spacers.
+  const rowHeights = new Map();
+  const windowListened = new WeakSet();
   const presentation = createViewRefreshPresentation({
     render: () => {
       if (!visible) return;
@@ -148,6 +195,10 @@ export function createWorkItemsView({
     root = container;
     presentation.mount(container);
   }
+  // Hiding stops DOM work only. A read in flight is dropped (its list and
+  // cursor stay as they were), and the complete list, its cursor and the
+  // subscription stay, so notices keep it current in memory and a return
+  // shows it at once.
   function hide() {
     const wasVisible = visible;
     visible = false;
@@ -155,39 +206,105 @@ export function createWorkItemsView({
     searchGeneration++;
     loading = false;
     morePages = false;
-    completeKey = "";
     renderedKey = "";
-    listCursor = null;
     followAgain = false;
     fallbackReload = false;
     heldRender = false;
-    subscription?.stop();
-    subscription = null;
+    hiddenPending = false;
+    hiddenFollowAt = Date.now();
+    clearTimeout(hiddenTimer);
+    hiddenTimer = null;
     itemScroll.interrupt();
     presentation.interrupt({ capture: wasVisible });
+  }
+  // The list in memory may be shown and followed: it was read complete for
+  // the current filter, by the current client, and carries a cursor.
+  function memoryValid() {
+    const c = client(),
+      key = filterKey();
+    return Boolean(
+      c &&
+      c === memoryClient &&
+      typeof c.listWorkItemChanges === "function" &&
+      listCursor &&
+      completeKey === key &&
+      itemsKey === key,
+    );
+  }
+  function forgetMemory() {
+    completeKey = "";
+    listCursor = null;
+    memoryClient = null;
+  }
+  function stopSubscription() {
+    subscription?.stop();
+    subscription = null;
+    subscriptionClient = null;
+  }
+  function subscribe() {
+    const c = client();
+    if (subscription && subscriptionClient === c) return;
+    stopSubscription();
+    if (!c) return;
+    subscriptionClient = c;
+    subscription = c.subscribe(
+      "",
+      (events) => {
+        if (
+          events?.length &&
+          !events.some((event) => !ROW_NEUTRAL_EVENTS.has(event?.kind))
+        )
+          return;
+        if (visible) void follow();
+        else {
+          hiddenPending = true;
+          scheduleHiddenFollow();
+        }
+      },
+      { onError: () => {} },
+    );
+  }
+  // At most one background changes read per hiddenFollowMs, counted from
+  // the last one or from hiding, so a burst of notices is one read.
+  function scheduleHiddenFollow() {
+    if (visible || hiddenTimer) return;
+    hiddenTimer = setTimeout(
+      () => {
+        hiddenTimer = null;
+        if (visible || !hiddenPending) return;
+        hiddenPending = false;
+        hiddenFollowAt = Date.now();
+        void follow();
+      },
+      Math.max(0, hiddenFollowAt + hiddenFollowMs - Date.now()),
+    );
   }
   async function show(taskId) {
     const previous = filterKey();
     if (taskId !== undefined) scope = taskId || "";
     if (visible && renderedKey && filterKey() !== previous) filterChanged();
+    const returning = !visible;
     visible = true;
+    clearTimeout(hiddenTimer);
+    hiddenTimer = null;
+    hiddenPending = false;
+    if (subscriptionClient !== client()) stopSubscription();
+    // A return to the list in memory paints it before the first await, with
+    // no page reads, then one changes read brings it current.
+    if (returning && root && memoryValid()) {
+      render();
+      // Notices while hidden dropped the changed items' search text.
+      if (query.trim()) void enrichSearchHistory();
+      subscribe();
+      await follow();
+      return;
+    }
     // An empty root means a fresh tab switch. Paint the loading shell before
     // the first await, so the tab shows at once even with nothing cached; the
     // first render, error or no-client markup replaces it.
     if (client() && root && !root.firstElementChild) paintShell();
     await reload();
-    if (visible && client() && !subscription)
-      subscription = client().subscribe(
-        "",
-        (events) => {
-          if (
-            !events?.length ||
-            events.some((event) => !ROW_NEUTRAL_EVENTS.has(event?.kind))
-          )
-            void follow();
-        },
-        { onError: () => {} },
-      );
+    if (visible) subscribe();
   }
   function paintShell() {
     const noun = plural.toLowerCase();
@@ -210,6 +327,7 @@ export function createWorkItemsView({
     again = false;
     followAgain = false;
     const token = ++generation;
+    const readClient = client();
     const filter = { taskId: scope, status: state };
     const afterFallback = fallbackReload;
     fallbackReload = false;
@@ -265,6 +383,7 @@ export function createWorkItemsView({
       }
       completeKey = key;
       listCursor = cursor || null;
+      memoryClient = readClient;
       // Cached pages may be older than the hub: a changes read brings them
       // current, unless this reload is itself the fallback of one. A client
       // without changes reads reads pages from the hub and follows nothing.
@@ -290,9 +409,8 @@ export function createWorkItemsView({
     } catch (error) {
       if (!visible || token !== generation) return;
       morePages = false;
-      completeKey = "";
+      forgetMemory();
       renderedKey = "";
-      listCursor = null;
       itemScroll.interrupt();
       presentation.interrupt();
       root.innerHTML = `<div class="mode-empty"><span class="eyebrow">${plural.toUpperCase()}</span><h2>Hub unavailable.</h2><p class="launcher-intro" role="alert">${esc(error.message)}</p><button data-items-retry>Retry</button></div>`;
@@ -308,13 +426,17 @@ export function createWorkItemsView({
       }
     }
   }
-  // Brings the complete list on screen current with one changes read: an
-  // item still matching the status filter replaces its row or is inserted by
-  // seq, and one that no longer matches leaves. Without a cursor (an older
-  // hub), or on a reset or malformed answer, the whole list is reloaded from
-  // the hub; a failed read keeps the list until the next notice.
+  // Brings the complete list in memory current with changes reads: an item
+  // still matching the status filter replaces its row or is inserted by seq,
+  // and one that no longer matches leaves. The read asks for pages and
+  // follows the hub's more, up to FOLLOW_PAGES; past them the next read goes
+  // on from the cursor reached. A visible view repaints once, at the end; a
+  // hidden one changes memory only. Without a cursor (an older hub), or on a
+  // reset or malformed answer, a visible view reloads the whole list from the
+  // hub, and a hidden one forgets its list so its next show reads it again. A
+  // failed read keeps the list until the next notice.
   async function follow() {
-    if (!visible || !root) return;
+    if (!root) return;
     if (loading) {
       followAgain = true;
       return;
@@ -325,8 +447,14 @@ export function createWorkItemsView({
       !c?.listWorkItemChanges ||
       !listCursor ||
       completeKey !== key ||
-      itemsKey !== key
+      itemsKey !== key ||
+      c !== memoryClient
     ) {
+      if (!visible) {
+        forgetMemory();
+        if (c !== subscriptionClient) stopSubscription();
+        return;
+      }
       // The reload this falls back to never follows on its own, so a client
       // without changes reads cannot alternate the two.
       if (!c?.listWorkItemChanges) fallbackReload = true;
@@ -336,56 +464,77 @@ export function createWorkItemsView({
     followAgain = false;
     const token = ++generation;
     const filter = { taskId: scope, status: state };
-    let fallback = false;
+    let fallback = false,
+      tasksChanged = false,
+      itemsChanged = false;
     try {
-      const [nextTasks, changes] = await Promise.all([
-        c.listTasks(),
+      const read = (since) =>
         c.listWorkItemChanges({
           kind,
           taskId: filter.taskId,
-          since: listCursor,
-        }),
+          since,
+          limit: PAGE_LIMIT,
+        });
+      const [nextTasks, first] = await Promise.all([
+        c.listTasks(),
+        read(listCursor),
       ]);
-      if (!visible || token !== generation) return;
+      if (token !== generation) return;
       // A filter change reads the new filter, which may follow as usual.
       if (filterKey() !== key) {
         again = true;
         return;
       }
-      if (
-        !changes?.changes ||
-        changes.reset ||
-        !parseCursor(changes.cursor) ||
-        !Array.isArray(changes.items)
-      ) {
-        fallback = true;
-        return;
-      }
-      listCursor = changes.cursor;
-      const tasksChanged = JSON.stringify(nextTasks) !== JSON.stringify(tasks);
+      tasksChanged = JSON.stringify(nextTasks) !== JSON.stringify(tasks);
       tasks = nextTasks;
-      let next = items;
-      for (const item of changes.items) {
-        if (item.kind && item.kind !== kind) continue;
-        if (next === items) next = items.slice();
-        const at = next.findIndex((entry) => entry.id === item.id);
-        const keep = !filter.status || item.status === filter.status;
-        if (at >= 0) {
-          if (keep) next[at] = item;
-          else next.splice(at, 1);
-        } else if (keep) {
-          const before = next.findIndex((entry) => entry.seq > item.seq);
-          next.splice(before < 0 ? next.length : before, 0, item);
+      let changes = first;
+      for (let page = 1; ; page++) {
+        if (
+          !changes?.changes ||
+          changes.reset ||
+          !parseCursor(changes.cursor) ||
+          !Array.isArray(changes.items) ||
+          // A page that names more must move past its since, or the reads
+          // would never end.
+          (changes.more && !advances(listCursor, changes.cursor))
+        ) {
+          fallback = true;
+          return;
         }
-        // Only a changed item's search text can be out of date.
-        searchHistory.delete(item.id);
+        // Each page is applied with its cursor, so a later failed page
+        // keeps what the earlier ones brought.
+        let next = items;
+        for (const item of changes.items) {
+          if (item.kind && item.kind !== kind) continue;
+          if (next === items) next = items.slice();
+          const at = next.findIndex((entry) => entry.id === item.id);
+          const keep = !filter.status || item.status === filter.status;
+          if (at >= 0) {
+            if (keep) next[at] = item;
+            else next.splice(at, 1);
+          } else if (keep) {
+            const before = next.findIndex((entry) => entry.seq > item.seq);
+            next.splice(before < 0 ? next.length : before, 0, item);
+          }
+          // Only a changed item's search text can be out of date.
+          searchHistory.delete(item.id);
+        }
+        if (next !== items) itemsChanged = true;
+        items = next;
+        listCursor = changes.cursor;
+        // A hub without paged reads names no more: its answer is complete.
+        if (!changes.more) break;
+        if (page >= FOLLOW_PAGES) {
+          followAgain = true;
+          break;
+        }
+        changes = await read(listCursor);
+        if (token !== generation) return;
+        if (filterKey() !== key) {
+          again = true;
+          return;
+        }
       }
-      const itemsChanged = next !== items;
-      items = next;
-      loading = false;
-      if (tasksChanged || heldRender) render();
-      else if (itemsChanged) updateList();
-      if (itemsChanged && query.trim()) void enrichSearchHistory();
     } catch {
       // A failed read (offline, a hub error) keeps the rows and cursor on
       // screen: the saved pages may be older than them. The next relevant
@@ -393,14 +542,27 @@ export function createWorkItemsView({
     } finally {
       if (token === generation) {
         loading = false;
-        if (fallback) fallbackReload = true;
-        if (fallback || again) void reload();
-        else if (followAgain) void follow();
-        else {
-          // A control released during this read, which found no change or
-          // failed: its held repaint is painted now.
-          if (heldRender) render();
-          itemScroll.flush();
+        if (visible) {
+          // A filter change already shows the new filter's loading state.
+          if (!fallback && !again) {
+            // heldRender: a control released during this read, which found
+            // no change or failed, still has its held repaint to paint.
+            if (tasksChanged || heldRender) render();
+            else if (itemsChanged) updateList();
+            if (itemsChanged && query.trim()) void enrichSearchHistory();
+          }
+          if (fallback) fallbackReload = true;
+          if (fallback || again) void reload();
+          else if (followAgain) void follow();
+          else itemScroll.flush();
+        } else if (fallback) {
+          // The hub cannot bring this list current: a return reads it again.
+          forgetMemory();
+          followAgain = false;
+        } else if (followAgain) {
+          followAgain = false;
+          hiddenPending = true;
+          scheduleHiddenFollow();
         }
       }
     }
@@ -518,6 +680,9 @@ export function createWorkItemsView({
     root.querySelector("[data-items-new]").onclick = () => edit();
     root.querySelector("[data-items-new-rail]").onclick = () => edit();
     renderedKey = renderKey;
+    // The new list's window is computed for the scroll position the frame
+    // restores, so the anchored row is rendered.
+    pendingScrollTop = itemScrollFrame.scroll?.scrollTop ?? null;
     updateSearchResults();
     itemScroll.afterRender(itemScrollFrame);
   }
@@ -581,8 +746,12 @@ export function createWorkItemsView({
   // statusOnly updates the count and status but keeps the rows on screen,
   // unless the list is empty and its empty text may need to change.
   function updateSearchResults(resetScroll = false, statusOnly = false) {
-    const list = root?.querySelector(".work-items-list");
-    if (!list) return;
+    const list = visible ? root?.querySelector(".work-items-list") : null;
+    // Hidden, the root holds another view.
+    if (!list) {
+      pendingScrollTop = null;
+      return;
+    }
     // Items of another filter are never shown: until the current filter's
     // first page arrives the list shows its loading state.
     const current = itemsKey === filterKey(),
@@ -608,13 +777,117 @@ export function createWorkItemsView({
         (query.trim() && current
           ? ` · ${pending ? "Searching current records and history…" : `${filtered.length} match${filtered.length === 1 ? "" : "es"}${morePages ? " so far" : ""}${unavailable ? ` · history unavailable for ${unavailable}` : ""}`}`
           : "") + loadingMore;
-    if (statusOnly && filtered.length && list.querySelector("[data-work-item]"))
+    if (
+      statusOnly &&
+      filtered.length &&
+      list.querySelector("[data-work-item]")
+    ) {
+      pendingScrollTop = null;
       return;
-    list.innerHTML = filtered.length
-      ? filtered.map(rowMarkup).join("")
-      : `<p class="work-items-empty fine">${!current ? `Loading ${plural.toLowerCase()}…` : pending ? `Searching ${plural.toLowerCase()} history…` : morePages ? `Loading more ${plural.toLowerCase()}…` : `No ${plural.toLowerCase()} match this search and the selected filters.`}</p>`;
+    }
+    if (resetScroll) pendingScrollTop = 0;
+    if (filtered.length > WINDOW_MIN_ROWS) {
+      windowed = filtered;
+      renderWindow(list);
+    } else {
+      windowed = null;
+      windowRange = null;
+      pendingScrollTop = null;
+      list.innerHTML = filtered.length
+        ? filtered.map(rowMarkup).join("")
+        : `<p class="work-items-empty fine">${!current ? `Loading ${plural.toLowerCase()}…` : pending ? `Searching ${plural.toLowerCase()} history…` : morePages ? `Loading more ${plural.toLowerCase()}…` : `No ${plural.toLowerCase()} match this search and the selected filters.`}</p>`;
+    }
     bindRows();
     if (resetScroll) root.querySelector(".work-items-main").scrollTop = 0;
+  }
+  // Renders the rows of the windowed list near the viewport, between spacers
+  // that keep the full list's height: the list scrolls, searches and anchors
+  // as a whole one, and only the rows near the viewport are in the DOM.
+  function renderWindow(list) {
+    const main = root.querySelector(".work-items-main"),
+      rows = windowed,
+      n = rows.length;
+    if (rowGap === null)
+      rowGap = parseFloat(getComputedStyle(list).rowGap) || 0;
+    let measured = 0,
+      measuredCount = 0;
+    for (const height of rowHeights.values()) {
+      measured += height;
+      measuredCount++;
+    }
+    const estimate = measuredCount ? measured / measuredCount : ROW_ESTIMATE_PX;
+    const scrollTop = pendingScrollTop ?? main?.scrollTop ?? 0;
+    pendingScrollTop = null;
+    // The list's top in the scroller's content, whatever its scroll now.
+    const listTop = main
+      ? list.getBoundingClientRect().top -
+        main.getBoundingClientRect().top +
+        main.scrollTop
+      : 0;
+    const viewTop = scrollTop - listTop - WINDOW_OVERSCAN_PX,
+      viewBottom =
+        scrollTop - listTop + (main?.clientHeight || 0) + WINDOW_OVERSCAN_PX;
+    // at[i] is where row i starts in the full list, gaps included.
+    const at = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++)
+      at[i + 1] = at[i] + (rowHeights.get(rows[i].id) ?? estimate) + rowGap;
+    let start = 0;
+    while (start < n - 1 && at[start + 1] <= viewTop) start++;
+    let end = start + 1;
+    while (end < n && at[end] < viewBottom) end++;
+    // In the grid each spacer has a gap after or before it, as a row does.
+    const spacer = (height) =>
+      `<div class="work-items-spacer" aria-hidden="true" style="height:${Math.max(0, height)}px"></div>`;
+    list.innerHTML =
+      (start ? spacer(at[start] - rowGap) : "") +
+      rows.slice(start, end).map(rowMarkup).join("") +
+      (end < n ? spacer(at[n] - at[end] - rowGap) : "");
+    list.querySelectorAll("[data-work-item]").forEach((row) => {
+      rowHeights.set(row.dataset.workItem, row.getBoundingClientRect().height);
+    });
+    windowRange = { start, end, n, listTop, from: at[start], to: at[end] };
+    if (main && !windowListened.has(main)) {
+      windowListened.add(main);
+      main.addEventListener("scroll", onWindowScroll, { passive: true });
+    }
+  }
+  // Moves the window, at most once a frame, when the viewport nears its
+  // edge. The first visible row keeps its place on screen.
+  function onWindowScroll() {
+    if (windowFrame || !windowed) return;
+    const frame =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame
+        : (run) => setTimeout(run, 0);
+    windowFrame = frame(() => {
+      windowFrame = 0;
+      if (!visible || !windowed || !windowRange) return;
+      const main = root.querySelector(".work-items-main"),
+        list = root.querySelector(".work-items-list");
+      if (!main || !list) return;
+      const viewTop = main.scrollTop - windowRange.listTop,
+        viewBottom = viewTop + main.clientHeight,
+        margin = WINDOW_OVERSCAN_PX / 2;
+      if (
+        (windowRange.start === 0 || viewTop - margin >= windowRange.from) &&
+        (windowRange.end === windowRange.n ||
+          viewBottom + margin <= windowRange.to)
+      )
+        return;
+      const bounds = main.getBoundingClientRect(),
+        anchor = [...list.querySelectorAll("[data-work-item]")].find(
+          (row) => row.getBoundingClientRect().bottom > bounds.top,
+        ),
+        anchorID = anchor?.dataset.workItem,
+        anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
+      renderWindow(list);
+      bindRows();
+      const moved = anchorID
+        ? list.querySelector(`[data-work-item="${CSS.escape(anchorID)}"]`)
+        : null;
+      const delta = moved ? moved.getBoundingClientRect().top - anchorTop : 0;
+      if (Math.abs(delta) > 0.5) main.scrollTop += delta;
+    });
   }
   async function enrichSearchHistory() {
     if (searchLoading) return;
