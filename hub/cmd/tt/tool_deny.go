@@ -267,7 +267,7 @@ func (c *toolDenyScan) shell(text string, depth int) {
 		c.failed = true
 		return
 	}
-	p := toolDenyParser{s: text}
+	p := toolDenyParser{s: text, self: c.self}
 	p.parse(0, 0, 0)
 	if p.failed {
 		c.failed = true
@@ -320,7 +320,10 @@ func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *too
 		}
 		if name == "kill" && in.psFed {
 			// ps aux | grep node | awk '{print $2}' | xargs kill signals
-			// every PID the filter picks (wi_135bd8782614e590).
+			// every PID the filter picks (wi_135bd8782614e590), and a wide
+			// ps listing, one not narrowed to PIDs, a parent, a group, a
+			// terminal or other users, with no filter all it lists
+			// (wi_9abac23013520426).
 			sum := toolDenySum{omitted: len(args)}
 			sum.add("ps")
 			sum.add("|")
@@ -344,7 +347,8 @@ func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *too
 		// pgrep substitution in a kill. The same for a filtered ps listing,
 		// piped in or on the done, and for a read with no loop, or a loop in
 		// a brace group or subshell that takes such input
-		// (wi_135bd8782614e590).
+		// (wi_135bd8782614e590). A wide ps listing, as toolDenyPsWide reads
+		// it, counts as a filtered one (wi_9abac23013520426).
 		var sum toolDenySum
 		kind := "pgrep"
 		switch {
@@ -395,9 +399,10 @@ func (c *toolDenyScan) command(words []string, depth int, in toolDenyStdin) *too
 // forLoop reads the head of a for loop, for NAME in WORDS, as a command of
 // its own: the parser ends it at the ";" or new line before "do". When a
 // word of the list holds a substitution that runs pgrep, or that filters a
-// ps listing with grep, awk or sed, NAME holds the PIDs it chose and a kill
-// of it later in the command fires host-pkill. A list of recorded PIDs or
-// of a PID file's contents does not.
+// ps listing with grep, awk or sed, or that runs a wide ps listing
+// (wi_9abac23013520426), NAME holds the PIDs it chose and a kill of it later
+// in the command fires host-pkill. A list of recorded PIDs or of a PID
+// file's contents does not.
 func (c *toolDenyScan) forLoop(args []string, in toolDenyStdin) {
 	if len(args) < 2 || args[1] != "in" || !toolDenyAssignment(args[0]+"=") {
 		return // for ((;;)), or for NAME with no list: "$@"
@@ -584,7 +589,9 @@ func toolDenyKillallSignal(args []string, i int) (sig string, at int, ok bool) {
 //     recorded PID is the safe form;
 //   - one a word of which holds a substitution that filters a ps listing
 //     with grep, awk or sed (in.psSub, wi_24d427e326911404): kill $(ps aux |
-//     grep node | awk '{print $2}'). kill $(ps -o pid= -p 123) filters
+//     grep node | awk '{print $2}'), or that runs a wide ps listing, as
+//     toolDenyPsWide reads its options (wi_9abac23013520426): kill $(ps -o
+//     pid=). kill $(ps -o pid= -p 123) is narrowed to one PID, filters
 //     nothing and does not fire;
 //   - one whose operand expands a loop variable in c.lists: the NAME of a
 //     for loop over either substitution, or a variable a read fed by pgrep
@@ -595,7 +602,8 @@ func toolDenyKillallSignal(args []string, i int) (sig string, at int, ok bool) {
 // The summary holds fixed words only: kill, its signal when it is a known
 // one, -1, $(pgrep) or $(ps), and a count of the rest; for a loop variable,
 // the loop's summary. A kill whose standard input is a filtered ps listing
-// (in.psFed), directly or through xargs, fires in command, before this.
+// or a wide one (in.psFed), directly or through xargs, fires in
+// command, before this.
 func (c *toolDenyScan) kill(args []string, in toolDenyStdin) {
 	sum := toolDenySum{}
 	sum.add("kill")
@@ -1234,11 +1242,16 @@ type toolDenyParser struct {
 	pgreps map[int]bool
 	// The same for a substitution that filters a ps listing: a grep, awk or
 	// sed that ps pipes into, directly or through other commands
-	// (wi_24d427e326911404).
+	// (wi_24d427e326911404), or a wide ps listing (psFilters).
 	psLists map[int]bool
 	// By index in cmds: psPipes, a ps or a command a ps pipeline pipes into;
-	// psFilters, a grep, awk or sed among those.
+	// psFilters, a grep, awk or sed among those, or a ps whose listing
+	// toolDenyPsWide calls wide: with no filter it picks all it lists
+	// (wi_9abac23013520426).
 	psPipes, psFilters map[int]bool
+	// The caller's own user, for a ps -u or -U. The zero value, which the
+	// other readers of the parser leave, takes every user as the caller's.
+	self toolDenyUser
 	// By index in cmds, the commands whose standard input is a process
 	// substitution or a here-string that runs pgrep (toolDenyFromPgrep) or
 	// filters a ps listing (toolDenyFromPs): done < <(pgrep node), done <<<
@@ -1276,7 +1289,8 @@ type toolDenyStdin struct {
 	from int    // 1 + the index in cmds of the command that pipes into it, or 0
 	// The pipeline that feeds it filters a ps listing: a ps pipes into a
 	// grep, awk or sed, which pipes into it, directly or through other
-	// commands (wi_135bd8782614e590).
+	// commands (wi_135bd8782614e590); or a wide ps listing pipes into it
+	// the same way (wi_9abac23013520426).
 	psFed bool
 	// Set by the scan, not the parser: a pgrep that pipes into it.
 	pgrep *toolDenyPgrep
@@ -1292,7 +1306,8 @@ type toolDenyStdin struct {
 }
 
 // sources reports, as toolDenyFrom bits, whether a command listed from index
-// from on runs pgrep or filters a ps listing.
+// from on runs pgrep or filters a ps listing, or is a wide ps listing
+// (psFilters).
 func (p *toolDenyParser) sources(from int) (found byte) {
 	for i := min(from, len(p.cmds)); i < len(p.cmds) && found != toolDenyFromPgrep|toolDenyFromPs; i++ {
 		if words := toolDenyCommandWords(p.cmds[i]); len(words) > 0 && toolDenyBase(words[0]) == "pgrep" {
@@ -1407,6 +1422,120 @@ func (p *toolDenyParser) sourceLoops() []byte {
 // toolDenyFilters are the commands that pick PIDs out of a ps listing.
 var toolDenyFilters = map[string]bool{
 	"grep": true, "egrep": true, "fgrep": true, "awk": true, "gawk": true, "mawk": true, "nawk": true, "sed": true, "gsed": true,
+}
+
+// The option letters of ps: those that take a value, attached or as the next
+// word, in a word with a dash and in a BSD word, where u is a format and
+// takes none; those that make a listing wide whatever else it selects
+// (every process, every user's with a terminal, by command name, or the
+// selection inverted); and those that narrow it with their value: by
+// process group or session, PID or terminal, and -u or -U unless
+// toolDenyUser.wide calls the value wide.
+const (
+	toolDenyPsValued     = "CGOUgoptu"
+	toolDenyPsBSDValued  = "GOUopt"
+	toolDenyPsAll        = "ACNaex"
+	toolDenyPsNarrow     = "gptuU"
+	toolDenyPsBSDNarrow  = "ptU"
+	toolDenyPsUnreadable = "$`" // an option letter or long name that is one is not read
+)
+
+// toolDenyPsWide reports whether the options of a ps, args, leave its
+// listing wide (wi_9abac23013520426): a listing is wide unless its
+// selection is narrow. Narrow means it selects only by PID (-p, --pid or a
+// bare PID word such as 123 or 123,456), by parent (--ppid), by process
+// group or session (-g), by terminal (-t), or by users all known not to be
+// the caller (-u or -U with a value self.wide does not call wide). So a
+// listing with no selection, plain ps or ps -o pid=, is wide. These make it
+// wide beside any narrow one: -A, -e or -x, which select every process or
+// every process of the caller, -a, -C, a -u or -U value that is the
+// caller's, and -N or --deselect, which invert the selection; ps -A -p 1
+// lists every process. Options are read by letter, inside a group such as
+// -ef, -eo or -ax too, and a word with no dash that is not a PID word is a
+// BSD word of options, such as ax, aux or x. A letter that takes a value
+// ends its word: the value is the rest of the word or, when nothing
+// follows, the next word, and its letters are not options, so -o pid=,time=
+// selects nothing. A long option other than --pid, --ppid and --deselect
+// is stepped over with the next word when that has no dash and the option
+// no "=". After "--" only PID words are read.
+//
+// An option letter, or a long option's name, that is a variable or a
+// substitution, such as $PS_OPTS or -$FLAGS, cannot be read; a value can,
+// so -p $PID and --ppid=$$ still narrow. Unless an option that can be read
+// makes the listing wide, a listing with one that cannot is taken as
+// narrow, as the check took every ps with no filter before this item.
+func toolDenyPsWide(args []string, self toolDenyUser) bool {
+	narrow, unread, operands := false, false, false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case toolDenyPsPIDs(a):
+			narrow = true
+			continue
+		case operands:
+			continue
+		case a == "--":
+			operands = true
+			continue
+		case strings.HasPrefix(a, "--"):
+			name, _, valued := strings.Cut(a[2:], "=")
+			if strings.ContainsAny(name, toolDenyPsUnreadable) {
+				unread = true
+				continue
+			}
+			if name == "deselect" {
+				return true
+			}
+			if !valued && i+1 < len(args) && (name == "pid" || name == "ppid" || !strings.HasPrefix(args[i+1], "-")) {
+				i++
+			}
+			narrow = narrow || name == "pid" || name == "ppid"
+			continue
+		}
+		letters, valued, narrows := a, toolDenyPsBSDValued, toolDenyPsBSDNarrow
+		if a != "" && a[0] == '-' {
+			letters, valued, narrows = a[1:], toolDenyPsValued, toolDenyPsNarrow
+		}
+		for j := 0; j < len(letters); j++ {
+			letter := letters[j]
+			if strings.IndexByte(toolDenyPsUnreadable, letter) >= 0 {
+				unread = true // the rest of the word is not read
+				break
+			}
+			if strings.IndexByte(toolDenyPsAll, letter) >= 0 {
+				return true
+			}
+			if strings.IndexByte(valued, letter) < 0 {
+				continue
+			}
+			value := letters[j+1:]
+			if value == "" && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			if (letter == 'u' || letter == 'U') && self.wide(value) {
+				return true
+			}
+			narrow = narrow || strings.IndexByte(narrows, letter) >= 0
+			break
+		}
+	}
+	return !narrow && !unread
+}
+
+// toolDenyPsPIDs reports whether a word is a bare list of PIDs: digits,
+// commas between them allowed.
+func toolDenyPsPIDs(word string) bool {
+	digits := false
+	for i := 0; i < len(word); i++ {
+		switch c := word[i]; {
+		case c >= '0' && c <= '9':
+			digits = true
+		case c != ',':
+			return false
+		}
+	}
+	return digits
 }
 
 // toolDenySpecial marks the bytes that can end a run of plain word text.
@@ -1578,7 +1707,8 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 				p.psLists[len(p.cmds)] = true
 			}
 			// A ps, or a command a ps pipeline pipes into; and a grep, awk or
-			// sed fed that way, which filters the listing.
+			// sed fed that way, which filters the listing, or a wide ps
+			// listing, which picks all it lists.
 			if cmd := toolDenyCommandWords(words); len(cmd) > 0 {
 				name := toolDenyBase(cmd[0])
 				fromPs := piped && p.psPipes[pipeFrom-1]
@@ -1588,7 +1718,7 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 					}
 					p.psPipes[len(p.cmds)] = true
 				}
-				if fromPs && toolDenyFilters[name] {
+				if fromPs && toolDenyFilters[name] || name == "ps" && toolDenyPsWide(cmd[1:], p.self) {
 					if p.psFilters == nil {
 						p.psFilters = map[int]bool{}
 					}
@@ -1603,9 +1733,9 @@ func (p *toolDenyParser) parse(pos int, term byte, nest int) int {
 		fed, pgrepSub, psSub = false, false, false
 	}
 	// expanded notes a substitution read since the command count was from
-	// that runs pgrep, or that filters a ps listing (p.psFilters). The
-	// commands it lists come after from, its own and those nested in it, so
-	// each is looked at once per level it is in.
+	// that runs pgrep, or that filters a ps listing or is a wide one
+	// (p.psFilters). The commands it lists come after from, its own and those
+	// nested in it, so each is looked at once per level it is in.
 	expanded := func(from int) {
 		for j := from; j < len(p.cmds) && !(pgrepSub && psSub); j++ {
 			words := toolDenyCommandWords(p.cmds[j])

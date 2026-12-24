@@ -830,6 +830,14 @@ func toolDenyKeywordCommand(unit string) string {
 	return strings.Repeat("! ", 15000) + strings.Repeat(unit, 30000/len(unit)) + "\npkill node"
 }
 
+// toolDenyWidePsChain is a pipeline of ps listings of every process, in the
+// option forms toolDenyPsWide reads, under the 64 KiB cap, that ends in a
+// kill. It is only classified, never run.
+func toolDenyWidePsChain() string {
+	unit := "ps -A -p 1 -o pid= | ps aux | ps -o pid=,etime= -ef | "
+	return strings.Repeat(unit, (toolDenyMaxCommand-64)/len(unit)) + "xargs kill"
+}
+
 const toolDenyAllRules = "pkill -f tt-deployer; npm run deploy:static; ssh truenas tailscale status"
 
 // a6: the added cost of the check per PreToolUse, measured against the same
@@ -867,6 +875,9 @@ func TestToolDenyCost(t *testing.T) {
 		// word, about 60 KiB. Reading the words again at each one cost 30 ms.
 		{"keywords then repeated case", toolDenyKeywordCommand("case a b "), 1},
 		{"keywords then repeated [[ ]]", toolDenyKeywordCommand("[[ ]] "), 1},
+		// wi_9abac23013520426: about 60 KiB of ps listings of every process
+		// piped one into the next, the last into a kill.
+		{"wide ps listings chained into a kill", toolDenyWidePsChain(), 1},
 	}
 	for n, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -2037,6 +2048,12 @@ var toolDenyRefused = []string{
 	`{ while read p; do kill $p; done; } < <(pgrep node)`,
 	`( while read p; do kill $p; done ) < <(pgrep node)`,
 	`{ until ! read p; do kill $p; done; } <<< "$(pgrep node)"`,
+	// wi_9abac23013520426: a kill fed by a wide ps listing, with no filter.
+	`ps -e -o pid= | xargs kill`,
+	`ps -o pid= | xargs kill`,
+	`kill $(ps -A -o pid=)`,
+	`for p in $(ps ax -o pid=); do kill $p; done`,
+	`ps aux | while read u p rest; do kill $p; done`,
 }
 
 // Safe forms and near misses: a PID from $!, a HUP to one PID, a process
@@ -2072,6 +2089,11 @@ var toolDenyAllowed = []string{
 	`ps -o pid= -p 123 | xargs kill`,
 	`{ while read p; do kill $p; done; } < job.pid`,
 	`{ while read p; do echo $p; done; } < <(pgrep node)`,
+	// wi_9abac23013520426: a wide ps listing that no kill reads, the probe,
+	// and a narrow listing.
+	`ps aux; kill 12345`,
+	`ps -e -o pid= | xargs kill -0`,
+	`ps -o pid= -t ttys001 | xargs kill`,
 }
 
 // requireToolDenyReason checks a refusal's stderr: the rule and all four
@@ -2315,6 +2337,209 @@ func TestToolDenyRefusePsPipes(t *testing.T) {
 		// A process substitution is not a group: its loop does not read the
 		// input given to the command after it.
 		`cat <(while read p; do kill $p; done) < <(pgrep node)`,
+	} {
+		if m := toolDenyClassify(command); toolDenyRefuses(m) || len(m) != 0 {
+			t.Errorf("%q: matches %s; want none", command, denyRuleNames(m))
+		}
+	}
+}
+
+// wi_9abac23013520426 u1, u7: a ps listing is wide unless its selection is
+// narrow, and the options that select every process, or every process of
+// the caller's own user, keep it wide beside a narrow one. Text only: no ps
+// is run.
+func TestToolDenyPsWide(t *testing.T) {
+	self := toolDenyUser{"501", "me"}
+	for _, args := range [][]string{
+		// u1: every process, or every process of the caller.
+		{"-A"}, {"-e"}, {"-x"},
+		{"-ef"}, {"-eo", "pid="}, {"-ax"}, {"-Ao", "pid="},
+		{"ax"}, {"aux"}, {"x"}, {"axo", "pid="},
+		{"-o", "pid=", "-e"},
+		// -p does not narrow a listing that selects every process.
+		{"-A", "-p", "1"}, {"-p", "1", "-A"}, {"-p1", "-e"}, {"-p", "123", "ax"},
+		// -u or -U with a value that toolDenyUser.wide calls wide.
+		{"-u", "me"}, {"-U", "501"}, {"-ume"}, {"-U0501"}, {"-u", "$USER"}, {"-u", "$(id -un)"},
+		{"-u", "other,me"}, {"-o", "pid=", "-u", "me"}, {"-p", "123", "-u", "me"},
+		{"-u"},
+		// u7: no selection, -a, or by command name.
+		{}, {"-o", "pid="}, {"-o", "pid=,time="}, {"-f"}, {"-l"}, {"u"}, {"au"}, {"-a"},
+		{"-a", "-p", "123"}, {"-t", "ttys001", "-a"},
+		{"-C", "node"}, {"-C", "node", "-p", "123"},
+		// A selection that is none of the narrow ones, or an inverted one.
+		{"-G", "staff"}, {"--sort", "pid"}, {"-N", "-p", "123"}, {"--deselect", "-p", "123"},
+		// A readable wide option beside one that cannot be read.
+		{"-e", "$PS_OPTS"}, {"$PS_OPTS", "-A"}, {"-e$X"},
+	} {
+		if !toolDenyPsWide(args, self) {
+			t.Errorf("ps %q: not wide; want wide", args)
+		}
+	}
+	for _, args := range [][]string{
+		// u7: by PID, parent, process group or session, terminal, or users
+		// all known not to be the caller. Letters in an option's value are
+		// not options.
+		{"-p", "123"}, {"-p123"}, {"-o", "pid=", "-p", "123"}, {"-fp", "123"},
+		{"-opid=,etime=", "-p", "123"}, {"-p", "123", "-o", "pid=,ppid=,user=,etime=,args="},
+		{"--pid", "123"}, {"--pid=123"}, {"123"}, {"-o", "pid=", "123,456"}, {"-o", "pid=", "--", "123"},
+		{"--ppid", "123"}, {"--ppid=123", "-o", "pid="},
+		{"-g", "123"}, {"-t", "ttys001"}, {"-txyz"}, {"t", "ttys001"},
+		{"-u", "other"}, {"-U", "0"}, {"-o", "pid=", "-U", "502"}, {"-u", "other,root"},
+		// The value of --pid or a narrow letter is read as a value, not as
+		// an option or a word that cannot be read.
+		{"-p", "$PID"}, {"-p$PID"}, {"--pid", "$!"}, {"--ppid=$$"}, {"-t", "$TTY"},
+		// Options that cannot be read keep the result the check gave every
+		// ps with no filter before this item: not wide.
+		{"$PS_OPTS"}, {"-o", "pid=", "$@"}, {"-$FLAGS"}, {"--$LONG"},
+	} {
+		if toolDenyPsWide(args, self) {
+			t.Errorf("ps %q: wide; want not wide", args)
+		}
+	}
+}
+
+// wi_9abac23013520426 u2, u3, u7: a kill a wide ps listing reaches with no
+// filter, on each route a filtered listing is followed, and the narrow
+// listings that stay allowed. Text only: none of these is run.
+func TestToolDenyRefuseWidePs(t *testing.T) {
+	// The kind and the summary, fixed words only.
+	for command, want := range map[string][2]string{
+		`ps -e -o pid= | xargs kill`:                                   {"ps", "ps | kill"},
+		`ps ax -o pid= | sort | xargs kill -9`:                         {"ps", "ps | kill (+1 args)"},
+		`kill $(ps -A -o pid=)`:                                        {"ps", "kill $(ps) (+1 args)"},
+		"kill `ps -A -o pid=`":                                         {"ps", "kill $(ps) (+1 args)"},
+		`for p in $(ps -A -o pid=); do kill $p; done`:                  {"ps", "for $(ps) kill (+1 args)"},
+		`ps -e -o pid= | while read p; do kill $p; done`:               {"ps", "ps | read kill"},
+		`while read p; do kill $p; done < <(ps -A -o pid=)`:            {"ps", "read $(ps) kill"},
+		`while read p; do kill $p; done <<< "$(ps -e -o pid=)"`:        {"ps", "read $(ps) kill"},
+		`{ while read p; do kill $p; done; } < <(ps ax -o pid=)`:       {"ps", "read $(ps) kill"},
+		`( while read p; do kill $p; done ) <<< "$(ps -x -o pid=)"`:    {"ps", "read $(ps) kill"},
+		`ps -u secret-user -o pid= -A -p 123 | xargs kill -s KILL`:     {"ps", "ps | kill (+2 args)"},
+		`for p in $(ps -o pid= -e | grep -v secret); do kill $p; done`: {"ps", "for $(ps) kill (+1 args)"},
+		`ps -o pid= | xargs kill`:                                      {"ps", "ps | kill"},
+		`kill $(ps -C secret -o pid=)`:                                 {"ps", "kill $(ps) (+1 args)"},
+	} {
+		m := toolDenyClassify(command)
+		if len(m) != 1 || m[0].rule != toolDenyHostPkill || m[0].kind != want[0] || strings.Join(m[0].parts, " ") != want[1] {
+			t.Errorf("%q: matches %+v; want host-pkill %s %q", command, m, want[0], want[1])
+		}
+	}
+	for _, command := range []string{
+		// Piped in directly, through xargs with options, through other
+		// commands, with wrappers or a path, or straight into kill.
+		`ps -ef | xargs kill`,
+		`ps -eo pid= | xargs -n1 kill -TERM`,
+		`ps x -o pid= | xargs kill`,
+		`ps aux | cut -c10-15 | xargs kill`,
+		`ps -ax -o pid= | tail -n +2 | sort -u | xargs kill`,
+		`ps -A -p 1 -o pid= | xargs kill`,
+		`ps -p 1 -A -o pid= | xargs kill`,
+		`/bin/ps -A -o pid= | xargs /bin/kill`,
+		`sudo ps -e -o pid= | xargs sudo kill`,
+		`ps -e -o pid= | kill -9`,
+		// A $( ) or backtick substitution, however deep.
+		`kill $(ps -e -o pid= | tail -n +2)`,
+		`kill -9 "$(ps aux | cut -c10-15)"`,
+		`kill $(echo $(ps -A -o pid=))`,
+		"kill -TERM `ps -ax -o pid=`",
+		// A for loop over it.
+		`for pid in $(ps -e -o pid=); do kill -9 "$pid"; done`,
+		"for p in `ps x -o pid=`; do kill ${p}; done",
+		// A read fed by it by pipe, process substitution or here-string, in
+		// a loop or not, brace groups and subshells included.
+		`ps -e -o pid= | while IFS= read -r pid; do kill -9 "$pid"; done`,
+		`ps -A -o pid= | until ! read p; do kill $p; done`,
+		`ps -e -o pid= | read p; kill $p`,
+		`read p < <(ps -A -o pid=); kill $p`,
+		`read p <<< "$(ps -e -o pid=)"; kill $p`,
+		`while read -r p; do kill $p; done <<< $(ps ax -o pid=)`,
+		`{ until ! read p; do kill $p; done; } <<< "$(ps -e -o pid=)"`,
+		`(while read p; do kill $p; done) < <(ps -x -o pid=)`,
+		`{ { while read p; do kill $p; done; }; } < <(ps -ef)`,
+		// Inside a shell or an eval.
+		`bash -c 'ps -e -o pid= | xargs kill'`,
+		`eval "kill \$(ps -A -o pid=)"`,
+		`sh -c 'for p in $(ps ax -o pid=); do kill $p; done'`,
+		// u7: a listing with no selection, with -a or by command name, on
+		// every route, and beside a narrow selection.
+		`ps | xargs kill`,
+		`ps -o pid= | tail -n +2 | xargs kill -9`,
+		`kill $(ps -o pid=)`,
+		"kill `ps -o pid=`",
+		`for p in $(ps -o pid=); do kill $p; done`,
+		`ps -o pid= | while read p; do kill $p; done`,
+		`while read p; do kill $p; done < <(ps -o pid=)`,
+		`{ while read p; do kill $p; done; } <<< "$(ps -o pid=)"`,
+		`ps u | xargs kill`,
+		`ps -a -o pid= | xargs kill`,
+		`ps -a -p 123 -o pid= | xargs kill`,
+		`ps -C node -o pid= | xargs kill`,
+		`kill $(ps -C node -o pid= -t ttys001)`,
+		`ps -G staff -o pid= | xargs kill`,
+		`ps -N -p 123 -o pid= | xargs kill`,
+		`ps -o pid= | grep -v 123 | xargs kill`,
+	} {
+		if m := toolDenyClassify(command); !toolDenyRefuses(m) {
+			t.Errorf("%q: matches %s; want host-pkill", command, denyRuleNames(m))
+		}
+	}
+	// -u or -U: wide for the caller's own user, or one the text cannot tell.
+	self := toolDenyUser{"501", "me"}
+	for command, wide := range map[string]bool{
+		`ps -u me -o pid= | xargs kill`:             true,
+		`ps -U 501 -o pid= | xargs kill`:            true,
+		`ps -ume -o pid= | xargs kill`:              true,
+		`kill $(ps -u $USER -o pid=)`:               true,
+		`ps -u other,me -o pid= | xargs kill`:       true,
+		`ps -u other -o pid= | xargs kill`:          false,
+		`kill $(ps -U 0 -o pid=)`:                   false,
+		`for p in $(ps -u other); do kill $p; done`: false,
+		`ps -u other,root | xargs kill`:             false,
+		`ps -a -u other | xargs kill`:               true,
+	} {
+		if m := toolDenyClassifyAs(command, self); toolDenyRefuses(m) != wide {
+			t.Errorf("%q as %+v: matches %s; want refused %v", command, self, denyRuleNames(m), wide)
+		}
+	}
+	for _, command := range []string{
+		// One PID, and letters in an option's value.
+		`ps -o pid= -p 123 | xargs kill`,
+		`kill $(ps -o pid= -p 123)`,
+		`for p in $(ps -o pid= -p 123); do kill $p; done`,
+		`ps -o pid=,time= -p 123 | xargs kill`,
+		`kill $(ps -opid=,etime= -p 123)`,
+		// u7: one form for each narrow selection: by PID (-p above, --pid,
+		// a bare PID word), by parent, by process group or session, and by
+		// terminal. Users all known not to be the caller are pinned below.
+		`ps -o pid= --pid 123 | xargs kill`,
+		`ps -o pid= --pid=123,456 | xargs kill`,
+		`kill $(ps -o pid= 123)`,
+		`ps -o pid= --ppid 123 | xargs kill`,
+		`for p in $(ps -o pid= --ppid=$$); do kill $p; done`,
+		`ps -o pid= -g 123 | xargs kill`,
+		`ps -o pid= -t ttys001 | while read p; do kill $p; done`,
+		`kill $(ps -o pid= -p "$pid")`,
+		// A wide listing that no kill reads.
+		`ps aux`,
+		`ps -ef | wc -l`,
+		`ps -A -o pid= | sort`,
+		`ps -e -o pid= | while read p; do echo $p; done`,
+		`for p in $(ps -A -o pid=); do echo $p; done`,
+		`while read p; do echo $p; done < <(ps ax)`,
+		`ps aux | xargs echo kill`,
+		// A wide listing in the same command line as an unrelated kill of a
+		// recorded PID.
+		`ps aux; kill 12345`,
+		`ps -ef > ps.txt; kill $(cat job.pid)`,
+		`ps -A -o pid= | head -1; kill $!`,
+		`ps -e | grep node && while read p; do kill $p; done < job.pid`,
+		// The probe.
+		`ps -e -o pid= | xargs kill -0`,
+		`kill -0 $(ps -A -o pid=)`,
+		`ps aux | while read u p rest; do kill -0 $p; done`,
+		// Quoted text is not a listing.
+		`echo 'ps -e -o pid= | xargs kill'`,
+		`kill '$(ps -A -o pid=)'`,
 	} {
 		if m := toolDenyClassify(command); toolDenyRefuses(m) || len(m) != 0 {
 			t.Errorf("%q: matches %s; want none", command, denyRuleNames(m))
